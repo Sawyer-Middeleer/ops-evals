@@ -19,6 +19,7 @@ Introduces the pluggable `InterfacePack` seam (allowing any suite to run over pl
       collector_args: tuple[str, ...] = ()
       env_resources: dict[str, int] = field(default_factory=dict)
 
+
   class InterfacePack(ABC):
       id: ClassVar[str]
       source_dir: ClassVar[Path]
