@@ -52,17 +52,17 @@ def test_default_policy_is_generic_and_extensible(tmp_path: Path):
     assert permitted("notes/credentials.md") is True
 
     # No org-specific paths hardcoded in DEFAULT_POLICY.
-    assert "personal-writing" not in DEFAULT_POLICY.excluded_directories
+    assert "private-journal" not in DEFAULT_POLICY.excluded_directories
     assert DEFAULT_POLICY.excluded_paths == ()
-    assert permitted("personal-writing/draft.md") is True
+    assert permitted("private-journal/draft.md") is True
 
     org_policy = DEFAULT_POLICY.extend(
-        excluded_directories=("personal-writing",),
+        excluded_directories=("private-journal",),
         excluded_paths=("private/ssh",),
     )
-    assert permitted("personal-writing/draft.md", policy=org_policy) is False
+    assert permitted("private-journal/draft.md", policy=org_policy) is False
     assert permitted("org/private/ssh/config", policy=org_policy) is False
-    assert permitted(r"C:\vault\Personal-Writing\note.md", policy=org_policy) is False
+    assert permitted(r"C:\vault\Private-Journal\note.md", policy=org_policy) is False
     assert permitted("org/private/ssh-guide.md", policy=org_policy) is True
 
 
