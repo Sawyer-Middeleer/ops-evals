@@ -25,10 +25,12 @@ ops-evals = "ops_evals.cli:main"
 
 [project.entry-points."ops_evals.suites"]
 sales-procurement = "ops_evals.suites.sales_procurement.suite:SalesProcurement"
+crm-attio = "ops_evals.suites.crm_attio.suite:CrmAttio"
 
 [project.entry-points."ops_evals.interfaces"]
 local-files = "ops_evals.interfaces.local_files:LocalFilesPack"
 gdrive-mcp = "ops_evals.interfaces.gdrive_mcp.pack:GdriveMcpPack"
+attio-mcp = "ops_evals.interfaces.attio_mcp.pack:AttioMcpPack"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/ops_evals"]

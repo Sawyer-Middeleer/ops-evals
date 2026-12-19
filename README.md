@@ -19,7 +19,7 @@ Run `ops-evals suites` to inspect all installed built-in and plugin suites in yo
 ### CRM & Pipeline Workflows
 | Suite | Category | Tool Surfaces | What It Evaluates | Status |
 |---|---|---|---|---|
-| `crm-attio` | Stateful CRM hygiene & mutation discipline | `attio-mcp` | Call debriefs, contact/company deduplication, deal updates, and abstention against a deterministic sandboxed Attio `stdio` MCP replica (synthetic B2B workspace or your own scrubbed Attio snapshot via `--snapshot`), graded host-side on state diffs, MCP audit integrity, and Risk–Coverage. | Planned (Slice 03) |
+| `crm-attio` | Stateful CRM hygiene & mutation discipline | `attio-mcp` | Call debriefs, contact/company deduplication, deal updates, and abstention against a deterministic sandboxed Attio `stdio` MCP replica (synthetic B2B workspace or your own scrubbed Attio snapshot via `--snapshot`), graded host-side on state diffs, MCP audit integrity, and Risk–Coverage. | Available |
 
 ### Custom & Private Plugin Suites
 External repositories register private or firm-specific suites and tool adapters via Python `entry_points` (`ops_evals.suites` and `ops_evals.interfaces`) without forking `ops-evals`.
@@ -51,25 +51,35 @@ Discover installed suites and interfaces:
 ops-evals suites
 ```
 
-Freeze an experiment plan (expanding a `(model × effort × skill)` matrix and hashing any local skill directories):
-
-```bash
-ops-evals plan \
-  --experiment experiment.json \
-  --dataset cases.md \
-  --snapshot ./my-docs \
-  --out ./run-plan.json
-```
-
-Run an evaluation on Modal or local Docker:
+Run a starter benchmark out of the box (using Harbor's zero-cost `oracle` and `nop` reference agents on Modal or Docker):
 
 ```bash
 ops-evals run \
-  --experiment experiment.json \
-  --dataset cases.md \
-  --snapshot ./my-docs \
+  --experiment examples/sales-procurement/gdrive-oracle-nop.json \
+  --dataset src/ops_evals/suites/sales_procurement/data/cases.md \
+  --snapshot src/ops_evals/suites/sales_procurement/data/kb \
   --env modal \
-  --out ./runs/exp-01
+  --out ./runs/sales-procurement-smoke
+
+ops-evals run \
+  --experiment examples/crm-attio/oracle-nop.json \
+  --dataset src/ops_evals/suites/crm_attio/data/cases.md \
+  --snapshot src/ops_evals/suites/crm_attio/data/snapshot/snapshot.json \
+  --env modal \
+  --out ./runs/crm-attio-smoke
+```
+
+Freeze an experiment plan (expanding a `(model × effort × skill)` matrix and hashing any local skill directories) or create a scrubbed frozen snapshot of your own docs / CRM export:
+
+```bash
+ops-evals snapshot --workflow sales-procurement --source ./my-docs --out ./frozen-kb
+ops-evals snapshot --workflow crm-attio --source ./scrubbed-attio.json --out ./frozen-crm
+
+ops-evals plan \
+  --experiment examples/sales-procurement/model-effort-matrix.json \
+  --dataset src/ops_evals/suites/sales_procurement/data/cases.md \
+  --snapshot ./frozen-kb \
+  --out ./run-plan.json
 ```
 
 Inspect baseline comparison deltas (`pass^k`, silent-error rate, latency, cost per passed trial) and drill into agent trajectories:
@@ -123,4 +133,4 @@ An experiment config can declare either explicit `profiles` or a `matrix` (`mode
 
 ## Architecture & Principles
 
-See [AGENTS.md](AGENTS.md) for repo design principles and [specs/ops-evals/README.md](specs/ops-evals/README.md) for the active architecture plan.
+See [AGENTS.md](AGENTS.md) for repository design principles, privacy guarantees, and extension contracts.

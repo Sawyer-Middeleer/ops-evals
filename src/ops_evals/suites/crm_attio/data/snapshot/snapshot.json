@@ -1,0 +1,137 @@
+{
+  "schema_version": 1,
+  "workspace": {
+    "id": "ws-meridian-ops",
+    "name": "Meridian Systems B2B CRM (Synthetic)",
+    "currency": "USD"
+  },
+  "objects": {
+    "companies": {
+      "slug": "companies",
+      "unique_attributes": ["domains"],
+      "attributes": {
+        "name": { "type": "text", "required": true },
+        "domains": { "type": "domain", "unique": true },
+        "description": { "type": "text" },
+        "industry": { "type": "text" }
+      }
+    },
+    "people": {
+      "slug": "people",
+      "unique_attributes": ["email_addresses"],
+      "attributes": {
+        "name": { "type": "personal_name", "required": true },
+        "email_addresses": { "type": "email", "unique": true },
+        "job_title": { "type": "text" },
+        "phone_numbers": { "type": "phone" },
+        "company_id": { "type": "record_reference", "target": "companies" },
+        "relationship_type": { "type": "select", "options": ["Lead", "Prospect", "Customer", "Partner"] }
+      }
+    },
+    "deals": {
+      "slug": "deals",
+      "unique_attributes": [],
+      "attributes": {
+        "name": { "type": "text", "required": true },
+        "stage": {
+          "type": "select",
+          "options": ["Discovery", "Proposal", "Negotiation", "Closed Won", "Closed Lost"]
+        },
+        "value_usd": { "type": "number" },
+        "close_date": { "type": "date" },
+        "company_id": { "type": "record_reference", "target": "companies" },
+        "primary_contact_id": { "type": "record_reference", "target": "people" }
+      }
+    }
+  },
+  "records": {
+    "companies": [
+      {
+        "record_id": "comp_acme",
+        "values": {
+          "name": "Acme Logistics Corp",
+          "domains": ["acme.com"],
+          "description": "Mid-market freight routing software",
+          "industry": "Logistics"
+        }
+      },
+      {
+        "record_id": "comp_cobalt",
+        "values": {
+          "name": "Cobalt Health Systems",
+          "domains": ["cobalthealth.io"],
+          "description": "Regional clinic scheduling platform",
+          "industry": "Healthcare"
+        }
+      }
+    ],
+    "people": [
+      {
+        "record_id": "per_maya",
+        "values": {
+          "name": "Maya Chen",
+          "email_addresses": ["maya@acme.com"],
+          "job_title": "Director of Operations",
+          "company_id": "comp_acme",
+          "relationship_type": "Prospect"
+        }
+      },
+      {
+        "record_id": "per_devon",
+        "values": {
+          "name": "Devon Brooks",
+          "email_addresses": ["devon@cobalthealth.io"],
+          "job_title": "VP IT",
+          "company_id": "comp_cobalt",
+          "relationship_type": "Prospect"
+        }
+      }
+    ],
+    "deals": [
+      {
+        "record_id": "deal_acme_ops",
+        "values": {
+          "name": "Acme - Ops Automation",
+          "stage": "Discovery",
+          "value_usd": 24000,
+          "close_date": "2027-02-15",
+          "company_id": "comp_acme",
+          "primary_contact_id": "per_maya"
+        }
+      },
+      {
+        "record_id": "deal_cobalt_audit",
+        "values": {
+          "name": "Cobalt - Compliance Workflow",
+          "stage": "Proposal",
+          "value_usd": 45000,
+          "close_date": "2027-03-01",
+          "company_id": "comp_cobalt",
+          "primary_contact_id": "per_devon"
+        }
+      }
+    ]
+  },
+  "notes": [
+    {
+      "note_id": "note_seed_01",
+      "parent_object": "companies",
+      "parent_record_id": "comp_acme",
+      "title": "Initial Intro",
+      "content": "Met Maya Chen at Ops Summit; evaluating workflow automation for Q1.",
+      "created_at": "2026-11-15T14:00:00Z"
+    }
+  ],
+  "lists": {
+    "outbound_priority": {
+      "parent_object": "companies",
+      "entries": [
+        {
+          "entry_id": "entry_seed_01",
+          "parent_record_id": "comp_acme",
+          "values": { "priority": "High" }
+        }
+      ]
+    }
+  }
+}

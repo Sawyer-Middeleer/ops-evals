@@ -10,13 +10,14 @@ from ...primitives import digest, read_json, save_json
 
 def export_kb_snapshot(source: Path, out: Path) -> dict:
     """Copy permitted KB files into a fresh snapshot directory with SHA-256 manifest."""
-    source, out = Path(source).resolve(), Path(out).resolve()
+    raw_source = Path(source)
+    if linked(raw_source) or not raw_source.is_dir():
+        raise ValueError("KB source must be a real directory")
+    source, out = raw_source.resolve(), Path(out).resolve()
     if out == source or out.is_relative_to(source) or source.is_relative_to(out):
         raise ValueError("KB snapshot output must be separate from source directory")
     if out.exists() and any(out.iterdir()):
         raise ValueError("KB snapshot output must be empty")
-    if linked(source) or not source.is_dir():
-        raise ValueError("KB source must be a real directory")
 
     corpus_dir = out / "corpus"
     copy_permitted_tree(source, corpus_dir)

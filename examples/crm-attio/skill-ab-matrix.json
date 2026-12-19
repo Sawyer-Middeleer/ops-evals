@@ -1,0 +1,38 @@
+{
+  "schema_version": 2,
+  "id": "crm-attio-skill-ab-matrix",
+  "workflow": "crm-attio",
+  "interface": "attio-mcp",
+  "baseline_profile_id": "sonnet-high__no-skill",
+  "matrix": {
+    "models": [
+      {
+        "id": "opus-high",
+        "agent": "claude-code",
+        "model": "anthropic/claude-opus-4-6",
+        "reasoning_effort": "high"
+      },
+      {
+        "id": "sonnet-high",
+        "agent": "claude-code",
+        "model": "anthropic/claude-sonnet-4-6",
+        "reasoning_effort": "high"
+      },
+      {
+        "id": "sonnet-med",
+        "agent": "claude-code",
+        "model": "anthropic/claude-sonnet-4-6",
+        "reasoning_effort": "medium"
+      }
+    ],
+    "skill_variants": [
+      { "id": "no-skill", "skills": [] },
+      { "id": "managing-crm-v2", "skills": ["./skills/managing-crm-v2"] }
+    ]
+  },
+  "repetitions": 3,
+  "seed": 42,
+  "timeout_seconds": 180,
+  "concurrency": 4,
+  "judge": { "kind": "deterministic" }
+}
