@@ -14,7 +14,7 @@ Run `ops-evals suites` to inspect all installed built-in and plugin suites in yo
 ### Document & Knowledge Workflows
 | Suite | Category | Tool Surfaces | What It Evaluates | Status |
 |---|---|---|---|---|
-| `sales-procurement` | Selective prediction & grounded extraction | `local-files`, `gdrive-mcp` | Tiered security & procurement questionnaires against a frozen vendor KB (or your own docs via `--snapshot`)—verbatim citation grounding, unapproved-draft traps, mandatory Tier-1 abstention, Risk–Coverage frontier, and optional simulated-user (`--user-agent`) clarification. | Planned (Slice 02) |
+| `sales-procurement` | Selective prediction & grounded extraction | `local-files`, `gdrive-mcp` | Tiered security & procurement questionnaires against a frozen vendor KB (or your own docs via `--snapshot`)—verbatim citation grounding, unapproved-draft traps, mandatory Tier-1 abstention, Risk–Coverage frontier, and optional simulated-user (`--user-agent`) clarification. | Available |
 
 ### CRM & Pipeline Workflows
 | Suite | Category | Tool Surfaces | What It Evaluates | Status |
