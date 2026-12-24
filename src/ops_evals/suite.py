@@ -22,23 +22,31 @@ RUN apt-get update \\
  && apt-get install -y --no-install-recommends bash ca-certificates curl git ripgrep \\
  && curl -fsSL https://deb.nodesource.com/setup_22.x | bash - \\
  && apt-get install -y --no-install-recommends nodejs \\
- && rm -rf /var/lib/apt/lists/*
+ && rm -rf /var/lib/apt/lists/* \\
+ && groupadd --gid 10001 opsagent \\
+ && useradd --uid 10001 --gid 10001 --create-home --shell /bin/bash opsagent \\
+ && mkdir -p /workspace /output /var/log/ops-evals-mcp \\
+ && chown -R opsagent:opsagent /workspace /output /var/log/ops-evals-mcp
 """
 
 JUDGE_DOCKERFILE = (
     HARBOR_BASE_DOCKERFILE
-    + """WORKDIR /workspace
-COPY evidence /evidence
-RUN chmod -R a-w /evidence && mkdir -p /output
+    + """COPY evidence /evidence
+RUN chown -R root:root /evidence && chmod -R a+rX,a-w /evidence \\
+ && mkdir -p /workspace /output && chown -R opsagent:opsagent /workspace /output
+USER opsagent
+WORKDIR /workspace
 """
 )
 
 JUDGE_TOOL_DOCKERFILE = (
     HARBOR_BASE_DOCKERFILE
-    + """WORKDIR /workspace
-COPY evidence /evidence
+    + """COPY evidence /evidence
 COPY kb /kb
-RUN chmod -R a-w /evidence /kb && mkdir -p /output
+RUN chown -R root:root /evidence /kb && chmod -R a+rX,a-w /evidence /kb \\
+ && mkdir -p /workspace /output && chown -R opsagent:opsagent /workspace /output
+USER opsagent
+WORKDIR /workspace
 """
 )
 
@@ -131,6 +139,14 @@ class EvaluationSuite:
             "grader_revision": revision,
         }
 
+    @classmethod
+    def default_dataset_path(cls) -> Path | None:
+        return None
+
+    @classmethod
+    def default_snapshot_path(cls) -> Path | None:
+        return None
+
     def snapshot(self, source: Path, revision: str, out: Path) -> dict:
         raise ValueError(f"{self.workflow} does not export snapshots")
 
@@ -158,6 +174,33 @@ class EvaluationSuite:
     ) -> CompiledTask:
         raise NotImplementedError
 
+    def simulate_oracle(
+        self,
+        case: dict,
+        dataset: dict,
+        snapshot: Path | None,
+        *,
+        interface: Any = None,
+    ) -> dict[str, Any]:
+        del case, dataset, snapshot, interface
+        raise NotImplementedError(f"{self.workflow} does not implement simulate_oracle")
+
+    def simulate_nop(
+        self,
+        case: dict,
+        dataset: dict,
+        snapshot: Path | None,
+        *,
+        interface: Any = None,
+    ) -> dict[str, Any]:
+        del dataset, snapshot, interface
+        return {
+            "trial_id": f"nop-{case['id']}",
+            "case_id": case["id"],
+            "status": "completed",
+            "output": None,
+        }
+
     def extract_trial_artifacts(
         self, case: dict, record: HarborTrialRecord, *, interface: Any = None
     ) -> dict[str, Any]:
@@ -169,6 +212,10 @@ class EvaluationSuite:
             "repetition": record.repetition,
             "status": record.status,
             "failure": record.failure,
+            "failure_category": record.failure_category,
+            "requested_effort": record.requested_effort,
+            "observed_effort": record.observed_effort,
+            "trace_summary": record.trace_summary,
             "elapsed_ms": record.elapsed_ms,
             "timings_ms": record.timings_ms,
             "usage": record.usage,

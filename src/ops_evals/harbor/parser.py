@@ -11,10 +11,38 @@ from typing import Any
 from ..accounting import normalize_harbor_usage
 from ..path_safety import linked
 from ..primitives import read_json
+from ..traces import inspect_trajectory
 from .config import canonical_agent_signature, compile_agent_config
 from .types import HarborTrialRecord, ProfileSpec
 
 PHASE_NAMES = ("environment_setup", "agent_setup", "agent_execution", "verifier")
+INFRA_EXCEPTION_TYPES = frozenset(
+    {
+        "EnvironmentStartTimeoutError",
+        "AgentSetupTimeoutError",
+        "SandboxBuildFailedError",
+        "HealthcheckError",
+        "SandboxLikelyOutOfMemoryError",
+        "MemoryLimitExceededError",
+        "SSHAccessError",
+        "AddTestsDirError",
+        "DownloadVerifierDirError",
+        "AgentAuthenticationError",
+        "ModelNotFoundError",
+        "UnsupportedModelParametersError",
+        "ApiRateLimitError",
+        "ApiUsageLimitError",
+        "ApiInternalServerError",
+        "ApiOverloadedError",
+        "ApiConnectionClosedError",
+        "ApiResponseStalledError",
+        "UnknownApiError",
+        "NetworkConnectionError",
+        "CancelledError",
+        "harbor_trial_missing",
+    }
+)
+TIMEOUT_EXCEPTION_TYPES = frozenset({"AgentTimeoutError", "VerifierTimeoutError", "Timeout"})
 
 
 def _parse_iso_ms(started: str | None, finished: str | None) -> int | None:
@@ -29,14 +57,16 @@ def _parse_iso_ms(started: str | None, finished: str | None) -> int | None:
     return delta_ms if delta_ms >= 0 else None
 
 
-def _classify_status(raw: dict[str, Any]) -> tuple[str, str | None]:
+def _classify_status(raw: dict[str, Any]) -> tuple[str, str | None, str | None]:
     exc = raw.get("exception_info")
     if isinstance(exc, dict) and exc:
         exc_type = str(exc.get("exception_type") or "HarborTrialException")
-        if "timeout" in exc_type.lower():
-            return "timeout", exc_type
-        return "failed", exc_type
-    return "completed", None
+        if exc_type in INFRA_EXCEPTION_TYPES:
+            return "failed", exc_type, "infra_error"
+        if exc_type in TIMEOUT_EXCEPTION_TYPES or "timeout" in exc_type.lower():
+            return "timeout", exc_type, "timeout"
+        return "failed", exc_type, "agent_error"
+    return "completed", None, None
 
 
 def _is_contained_regular_file(folder: Path, file_path: Path) -> bool:
@@ -211,6 +241,8 @@ def parse_job_results(
     for key, group in planned_by_key.items():
         found = discovered.get(key, [])
         for idx, trial in enumerate(group):
+            profile_spec = profiles_by_id.get(trial["profile_id"])
+            req_effort = profile_spec.reasoning_effort if profile_spec is not None else None
             if idx >= len(found):
                 records_by_id[trial["trial_id"]] = HarborTrialRecord(
                     trial_id=trial["trial_id"],
@@ -227,23 +259,32 @@ def parse_job_results(
                     trajectory_path=None,
                     artifacts={},
                     raw_result_path=None,
+                    failure_category="infra_error",
+                    requested_effort=req_effort,
+                    observed_effort=None,
+                    trace_summary=None,
                 )
                 continue
             _, entry, raw = found[idx]
-            status, failure = _classify_status(raw)
+            status, failure, failure_category = _classify_status(raw)
             timings = {
                 phase: _parse_iso_ms(
                     (raw.get(phase) or {}).get("started_at"), (raw.get(phase) or {}).get("finished_at")
                 )
                 for phase in PHASE_NAMES
             }
-            traj = entry / "agent" / "trajectory.json"
+            agent_dir = entry / "agent"
+            traj = agent_dir / "trajectory.json"
+            traj_valid = not linked(agent_dir) and agent_dir.is_dir() and _is_contained_regular_file(agent_dir, traj)
             rel_trial = entry.relative_to(root).as_posix() if entry.is_relative_to(root) else str(entry)
             rel_traj = (
                 traj.relative_to(root).as_posix()
-                if traj.is_file() and traj.is_relative_to(root)
-                else (str(traj) if traj.is_file() else None)
+                if traj_valid and traj.is_relative_to(root)
+                else (str(traj) if traj_valid else None)
             )
+            trace_summary = inspect_trajectory(traj, containment_root=agent_dir) if traj_valid else None
+            obs_efforts = (trace_summary or {}).get("observed_efforts") or []
+            observed_effort = obs_efforts[-1] if obs_efforts else None
             rel_raw = (
                 (entry / "result.json").relative_to(root).as_posix()
                 if entry.is_relative_to(root)
@@ -265,6 +306,10 @@ def parse_job_results(
                 trajectory_path=rel_traj,
                 artifacts=_index_artifacts(entry),
                 raw_result_path=rel_raw,
+                failure_category=failure_category,
+                requested_effort=req_effort,
+                observed_effort=observed_effort,
+                trace_summary=trace_summary,
             )
 
     return [records_by_id[trial["trial_id"]] for trial in plan_trials]

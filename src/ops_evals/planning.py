@@ -38,13 +38,31 @@ def _integer(value: object, name: str, minimum: int = 1, maximum: int | None = N
 
 
 def expand_matrix(matrix: dict[str, Any]) -> list[dict[str, Any]]:
-    """Expand a {models, skill_variants} matrix into concrete Harbor profile dicts with tags."""
+    """Expand a {models, efforts?, skill_variants?} matrix into concrete Harbor profile dicts with tags."""
     if not isinstance(matrix, dict):
         raise ValueError("experiment.matrix must be a JSON object")
     models = matrix.get("models")
-    variants = matrix.get("skill_variants")
     if not isinstance(models, list) or not models:
         raise ValueError("experiment.matrix.models must be a nonempty list")
+
+    has_efforts = "efforts" in matrix and matrix["efforts"] is not None
+    efforts: list[str | None]
+    if has_efforts:
+        raw_efforts = matrix["efforts"]
+        if (
+            not isinstance(raw_efforts, list)
+            or not raw_efforts
+            or any(not isinstance(e, str) or not e.strip() for e in raw_efforts)
+        ):
+            raise ValueError("experiment.matrix.efforts must be a nonempty list of strings")
+        efforts = [e.strip() for e in raw_efforts]
+        has_variants = "skill_variants" in matrix and matrix["skill_variants"] is not None
+        variants = matrix["skill_variants"] if has_variants else [{"id": "default", "skills": []}]
+    else:
+        efforts = [None]
+        has_variants = True
+        variants = matrix.get("skill_variants")
+
     if not isinstance(variants, list) or not variants:
         raise ValueError("experiment.matrix.skill_variants must be a nonempty list")
 
@@ -53,26 +71,38 @@ def expand_matrix(matrix: dict[str, Any]) -> list[dict[str, Any]]:
         if not isinstance(model_entry, dict):
             raise ValueError("matrix.models entries must be objects")
         model_id = safe_id(model_entry.get("id"))
-        for variant_entry in variants:
-            if not isinstance(variant_entry, dict):
-                raise ValueError("matrix.skill_variants entries must be objects")
-            variant_id = safe_id(variant_entry.get("id"))
-            merged = deepcopy(model_entry)
-            merged["id"] = safe_id(f"{model_id}__{variant_id}")
-            if "skills" in variant_entry:
-                merged["skills"] = deepcopy(variant_entry["skills"])
-            if "prompt_template" in variant_entry and variant_entry["prompt_template"] is not None:
-                merged["prompt_template"] = variant_entry["prompt_template"]
-            if "agent_kwargs" in variant_entry and isinstance(variant_entry["agent_kwargs"], dict):
-                base_kwargs = deepcopy(merged.get("agent_kwargs") or {})
-                base_kwargs.update(variant_entry["agent_kwargs"])
-                merged["agent_kwargs"] = base_kwargs
-            tags = dict(merged.get("tags") or {})
-            tags.update(dict(variant_entry.get("tags") or {}))
-            tags["model_group"] = model_id
-            tags["skill_variant"] = variant_id
-            merged["tags"] = tags
-            expanded.append(merged)
+        for effort in efforts:
+            for variant_entry in variants:
+                if not isinstance(variant_entry, dict):
+                    raise ValueError("matrix.skill_variants entries must be objects")
+                variant_id = safe_id(variant_entry.get("id"))
+                merged = deepcopy(model_entry)
+                if has_efforts:
+                    merged["reasoning_effort"] = effort
+                    merged["id"] = (
+                        safe_id(f"{model_id}__{effort}__{variant_id}")
+                        if has_variants
+                        else safe_id(f"{model_id}__{effort}")
+                    )
+                else:
+                    merged["id"] = safe_id(f"{model_id}__{variant_id}")
+                if "skills" in variant_entry:
+                    merged["skills"] = deepcopy(variant_entry["skills"])
+                if "prompt_template" in variant_entry and variant_entry["prompt_template"] is not None:
+                    merged["prompt_template"] = variant_entry["prompt_template"]
+                if "agent_kwargs" in variant_entry and isinstance(variant_entry["agent_kwargs"], dict):
+                    base_kwargs = deepcopy(merged.get("agent_kwargs") or {})
+                    base_kwargs.update(variant_entry["agent_kwargs"])
+                    merged["agent_kwargs"] = base_kwargs
+                tags = dict(merged.get("tags") or {})
+                tags.update(dict(variant_entry.get("tags") or {}))
+                tags["model_group"] = model_id
+                tags["skill_variant"] = variant_id
+                if has_efforts and effort is not None:
+                    tags["effort_requested"] = effort
+                    tags["effort"] = effort
+                merged["tags"] = tags
+                expanded.append(merged)
     return expanded
 
 

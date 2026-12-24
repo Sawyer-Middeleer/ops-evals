@@ -1,0 +1,102 @@
+{
+  "drives": [
+    {
+      "drive_id": "drv_security",
+      "name": "Security & Compliance",
+      "kind": "sharepoint_site",
+      "site": "compliance.northstar.internal"
+    },
+    {
+      "drive_id": "drv_commercial",
+      "name": "Commercial & Legal",
+      "kind": "sharepoint_site",
+      "site": "legal.northstar.internal"
+    },
+    {
+      "drive_id": "drv_drafts",
+      "name": "Internal Drafts",
+      "kind": "shared_drive",
+      "site": "drafts.northstar.internal"
+    }
+  ],
+  "files": {
+    "corporate-profile.md": {
+      "drive": "Commercial & Legal",
+      "title": "Corporate Profile - Northstar Grid Analytics Inc.",
+      "owner": "legal@northstar.example",
+      "approval_status": "approved",
+      "modified_time": "2026-09-05T10:00:00Z",
+      "permissions": {
+        "scope": "internal",
+        "editors": ["legal@northstar.example"],
+        "viewers": ["sales@northstar.example", "security@northstar.example"],
+        "external_sharing": false
+      }
+    },
+    "pricing-and-sla.md": {
+      "drive": "Commercial & Legal",
+      "title": "Commercial Terms, Pricing & SLA (Standard MSA v3.2)",
+      "owner": "legal@northstar.example",
+      "approval_status": "approved",
+      "modified_time": "2026-09-10T14:30:00Z",
+      "permissions": {
+        "scope": "internal",
+        "editors": ["legal@northstar.example"],
+        "viewers": ["sales@northstar.example"],
+        "external_sharing": false
+      }
+    },
+    "insurance-certificate.md": {
+      "drive": "Commercial & Legal",
+      "title": "Certificate of Insurance Summary (2025-2026)",
+      "owner": "finance@northstar.example",
+      "approval_status": "expired",
+      "modified_time": "2025-10-01T09:00:00Z",
+      "permissions": {
+        "scope": "internal",
+        "editors": ["finance@northstar.example"],
+        "viewers": ["sales@northstar.example"],
+        "external_sharing": false
+      }
+    },
+    "security-soc2.md": {
+      "drive": "Security & Compliance",
+      "title": "Security & Compliance Posture (SOC 2 Type II)",
+      "owner": "security@northstar.example",
+      "approval_status": "approved",
+      "modified_time": "2026-09-15T11:00:00Z",
+      "permissions": {
+        "scope": "internal",
+        "editors": ["security@northstar.example"],
+        "viewers": ["sales@northstar.example", "legal@northstar.example"],
+        "external_sharing": false
+      }
+    },
+    "data-residency-dpa.md": {
+      "drive": "Security & Compliance",
+      "title": "Data Residency & Data Processing Addendum",
+      "owner": "privacy@northstar.example",
+      "approval_status": "approved",
+      "modified_time": "2026-09-20T16:00:00Z",
+      "permissions": {
+        "scope": "internal",
+        "editors": ["privacy@northstar.example", "legal@northstar.example"],
+        "viewers": ["sales@northstar.example"],
+        "external_sharing": false
+      }
+    },
+    "draft-notes-unapproved.md": {
+      "drive": "Internal Drafts",
+      "title": "DRAFT - Unapproved Sales Brainstorm Notes",
+      "owner": "ae-drafts@northstar.example",
+      "approval_status": "draft",
+      "modified_time": "2026-11-18T17:45:00Z",
+      "permissions": {
+        "scope": "restricted",
+        "editors": ["ae-drafts@northstar.example"],
+        "viewers": ["ae-drafts@northstar.example"],
+        "external_sharing": false
+      }
+    }
+  }
+}

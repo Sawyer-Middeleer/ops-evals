@@ -1,5 +1,5 @@
-"""Sales procurement questionnaire evaluation suite (local-files and gdrive-mcp)."""
+"""Sales procurement questionnaire evaluation suite (`local-files` and `drive`)."""
 
-from .suite import WORKFLOW, SalesProcurement
+from .suite import SalesProcurement
 
-__all__ = ["WORKFLOW", "SalesProcurement"]
+__all__ = ["SalesProcurement"]

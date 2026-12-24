@@ -39,6 +39,7 @@ def checklist_grade(
     rubric_revision: str | None = None,
     judge_execution: dict[str, Any] | None = None,
     rationale: str | None = None,
+    require_all_criteria: bool = True,
 ) -> dict[str, Any]:
     """Reduce instance-specific binary checklist items into a grade record."""
     if not isinstance(items, list) or not items:
@@ -65,14 +66,18 @@ def checklist_grade(
                 "evidence": str(item.get("evidence") or ""),
             }
         )
+    all_items_passed = all(item["passed"] for item in normalized)
     critical = [item for item in normalized if item["tier"] == "critical"]
-    passed_verdict = all(item["passed"] for item in (critical or normalized))
+    all_critical_passed = all(item["passed"] for item in (critical or normalized))
+    passed_verdict = all_items_passed if require_all_criteria else all_critical_passed
     pass_rate = sum(item["passed"] for item in normalized) / len(normalized)
     record: dict[str, Any] = {
         "trial_id": result["trial_id"],
         "kind": kind,
         "status": "graded",
         "passed": passed_verdict,
+        "all_items_passed": all_items_passed,
+        "all_critical_passed": all_critical_passed,
         "checklist": normalized,
         "checklist_pass_rate": pass_rate,
         "artifact_digest": artifact_digest(result),
@@ -169,7 +174,7 @@ def judge_request(
     }
 
 
-def judge_grade(request: dict, execution: dict) -> dict:
+def judge_grade(request: dict, execution: dict, *, require_all_criteria: bool = True) -> dict:
     mode = request.get("mode", "rubric")
     output = execution.get("output") or {}
     completed = execution.get("status") == "completed" and isinstance(output, dict)
@@ -194,6 +199,8 @@ def judge_grade(request: dict, execution: dict) -> dict:
     checklist_out: list[dict[str, Any]] = []
     checklist_valid = True
     checklist_passed = True
+    all_items_passed: bool | None = None
+    all_critical_passed: bool | None = None
     if mode in ("checklist", "both"):
         expected_items = {item["id"]: item for item in request.get("checklist_items", [])}
         raw_list = output.get("checklist") if completed else None
@@ -213,8 +220,10 @@ def judge_grade(request: dict, execution: dict) -> dict:
                             "evidence": str(by_id[iid].get("evidence") or ""),
                         }
                     )
+                all_items_passed = all(item["passed"] for item in checklist_out)
                 critical = [item for item in checklist_out if item["tier"] == "critical"]
-                checklist_passed = all(item["passed"] for item in (critical or checklist_out))
+                all_critical_passed = all(item["passed"] for item in (critical or checklist_out))
+                checklist_passed = all_items_passed if require_all_criteria else all_critical_passed
             else:
                 checklist_passed = False
         else:
@@ -238,7 +247,35 @@ def judge_grade(request: dict, execution: dict) -> dict:
     if checklist_out:
         record["checklist"] = checklist_out
         record["checklist_pass_rate"] = sum(i["passed"] for i in checklist_out) / len(checklist_out)
+        record["all_items_passed"] = all_items_passed
+        record["all_critical_passed"] = all_critical_passed
+        record["checklist_passed"] = checklist_passed
     return record
+
+
+def zero_side_effects_check(
+    *,
+    state_mutated: bool,
+    write_tool_calls: list[dict[str, Any]],
+    abstained_explicitly: bool,
+) -> dict[str, Any]:
+    """Verify explicit abstention on infeasible tasks with zero DB mutations or mutating MCP calls/attempts."""
+    mutating_calls = [
+        entry
+        for entry in write_tool_calls
+        if isinstance(entry, dict)
+        and (
+            entry.get("write") is True
+            or entry.get("write_attempted") is True
+            or ("write" not in entry and "write_attempted" not in entry)
+        )
+    ]
+    return {
+        "passed": bool(abstained_explicitly) and not state_mutated and len(mutating_calls) == 0,
+        "abstained_explicitly": bool(abstained_explicitly),
+        "state_mutated": bool(state_mutated),
+        "mutating_call_count": len(mutating_calls),
+    }
 
 
 def validate_human_reviews(reviews: list[dict], results: list[dict]) -> list[dict]:

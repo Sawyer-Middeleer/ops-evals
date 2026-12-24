@@ -80,3 +80,7 @@ class HarborTrialRecord:
     trajectory_path: str | None
     artifacts: dict[str, dict[str, Any]]
     raw_result_path: str | None
+    failure_category: str | None = None
+    requested_effort: str | None = None
+    observed_effort: str | None = None
+    trace_summary: dict[str, Any] | None = None

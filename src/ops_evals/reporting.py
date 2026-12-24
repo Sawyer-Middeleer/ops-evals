@@ -6,19 +6,44 @@ import json
 from collections import Counter, defaultdict
 from copy import deepcopy
 from pathlib import Path
+from statistics import median
 from typing import Any
 
 from .accounting import summarize_usage
 from .metrics import (
+    _complete_usd,
+    _usd_per_pass,
     capability_vs_regression,
     checklist_summary,
     compare_profiles,
     distribution,
+    effort_curves,
     judge_calibration,
     reliability_summary,
 )
 
 __all__ = ["distribution", "summarize", "write_summary"]
+
+
+def _trace_diagnostics(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    traces = [
+        row["trace_summary"]
+        for row in rows
+        if isinstance(row.get("trace_summary"), dict) and row["trace_summary"].get("available") is True
+    ]
+    step_counts = [t["step_count"] for t in traces if type(t.get("step_count")) is int and t["step_count"] >= 0]
+    tool_calls = [
+        t["tool_call_count"] for t in traces if type(t.get("tool_call_count")) is int and t["tool_call_count"] >= 0
+    ]
+    trials_with_loops = sum(
+        1 for t in traces if isinstance(t.get("repeated_tool_loops"), list) and len(t["repeated_tool_loops"]) > 0
+    )
+    return {
+        "trials_with_trajectory": len(traces),
+        "trials_with_tool_loops": trials_with_loops,
+        "median_steps": median(step_counts) if step_counts else None,
+        "median_tool_calls": median(tool_calls) if tool_calls else None,
+    }
 
 
 def _metrics(rows: list, grades: list, suite) -> dict:
@@ -31,8 +56,11 @@ def _metrics(rows: list, grades: list, suite) -> dict:
     return {
         "planned": planned,
         "completed": counts["completed"],
+        "completed_coverage": counts["completed"] / planned if planned else None,
         "failed": counts["failed"],
         "timeout": counts["timeout"],
+        "infra_errors": sum(row.get("failure_category") == "infra_error" for row in rows),
+        "agent_errors": sum(row.get("failure_category") == "agent_error" for row in rows),
         "duplicate": counts["duplicate"],
         "pending_execution": counts["pending"],
         "graded": graded,
@@ -49,6 +77,7 @@ def _metrics(rows: list, grades: list, suite) -> dict:
         "by_task_kind": task_split["by_task_kind"],
         "regression_all_passed": task_split["regression_all_passed"],
         "checklists": checklist_summary(grades, trial_ids=row_ids),
+        "trace_diagnostics": _trace_diagnostics(rows),
         **suite.metrics(rows),
     }
 
@@ -122,6 +151,14 @@ def summarize(
                 "profile_id": trial["profile_id"],
                 "repetition": trial.get("repetition"),
                 "status": status,
+                "failure_category": result.get("failure_category"),
+                "requested_effort": (
+                    result.get("requested_effort")
+                    if result.get("requested_effort") is not None
+                    else (trial.get("profile") or {}).get("reasoning_effort")
+                ),
+                "observed_effort": result.get("observed_effort"),
+                "trace_summary": result.get("trace_summary"),
                 "passed": passed,
                 "scores": scores if isinstance(scores, dict) else {},
                 "elapsed_ms": result.get("elapsed_ms"),
@@ -143,6 +180,7 @@ def summarize(
             [r for r in results if r["trial_id"] in case_trials], metrics["planned"]
         )
 
+    profile_specs = {p["id"]: p for p in experiment.get("profiles", []) if isinstance(p, dict) and "id" in p}
     by_profile: dict[str, dict[str, Any]] = {}
     for profile_id in sorted({r["profile_id"] for r in rows}):
         profile_rows = [row for row in rows if row["profile_id"] == profile_id]
@@ -152,10 +190,33 @@ def summarize(
         metrics["accounting"] = summarize_usage(
             [r for r in results if r["trial_id"] in profile_trial_ids], len(profile_rows)
         )
+        metrics["cost_per_solved_task_usd"] = _usd_per_pass(_complete_usd(metrics), int(metrics.get("passed") or 0))
+        spec = profile_specs.get(profile_id) or {}
+        req_effort = spec.get("reasoning_effort")
+        if req_effort is None:
+            req_effort = next(
+                (r.get("requested_effort") for r in profile_rows if r.get("requested_effort") is not None), None
+            )
+        observed_set: set[str] = set()
+        for r in profile_rows:
+            if isinstance(r.get("observed_effort"), str) and r["observed_effort"].strip():
+                observed_set.add(r["observed_effort"].strip())
+            ts = r.get("trace_summary")
+            if isinstance(ts, dict):
+                for item in ts.get("observed_efforts") or ():
+                    if isinstance(item, str) and item.strip():
+                        observed_set.add(item.strip())
+        observed = sorted(observed_set)
+        confirmed = True if (req_effort is None or req_effort in observed) else (False if observed else None)
+        metrics["effort"] = {
+            "requested": req_effort,
+            "observed": observed,
+            "confirmed": confirmed,
+        }
         by_profile[profile_id] = metrics
 
+    curves = effort_curves(by_profile, profile_specs)
     effective_baseline = baseline_profile_id or experiment.get("baseline_profile_id")
-    profile_specs = {p["id"]: p for p in experiment.get("profiles", []) if isinstance(p, dict) and "id" in p}
     comparison = None
     if isinstance(effective_baseline, str) and effective_baseline in by_profile:
         suite_cmp = getattr(suite, "compare_metrics", None)
@@ -185,6 +246,7 @@ def summarize(
         "judge_calibration": judge_calibration([g for g in grades if g["trial_id"] in trial_ids]),
         "by_case": by_case,
         "by_profile": by_profile,
+        "effort_curves": curves,
         "comparison": comparison,
         "trials": rows,
         "viewer": {"command": viewer_command, "jobs_dir": "harbor-jobs"},

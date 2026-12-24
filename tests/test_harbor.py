@@ -27,6 +27,7 @@ from ops_evals.harbor import (
     validate_user_agent,
     write_task_files,
 )
+from ops_evals.suite import HARBOR_BASE_DOCKERFILE, JUDGE_DOCKERFILE, JUDGE_TOOL_DOCKERFILE, EvaluationSuite
 
 
 def _find_harbor() -> str | None:
@@ -80,22 +81,32 @@ def test_bijective_profiles_and_user_agent_preflight():
 def test_render_task_toml_and_live_harbor_schemas(tmp_path: Path):
     server = validate_mcp_server(
         McpServerSpec(
-            name="attio",
+            name="crm",
             command="python3",
-            args=("/opt/ops-evals/mcp/attio/server.py", "--db", "/var/lib/attio/state.db"),
+            args=("/opt/ops-evals/mcp/crm/server.py", "--db", "/var/lib/ops-evals-crm/state.sqlite3"),
         )
     )
     rendered = render_task_toml(agent_timeout_sec=180, verifier_timeout_sec=60, mcp_servers=(server,))
     parsed = tomllib.loads(rendered)
     assert parsed["schema_version"] == "1.4"
+    assert parsed["agent"]["user"] == "opsagent"
+    assert parsed["verifier"]["user"] == "root"
     assert parsed["environment"]["mcp_servers"] == [
         {
-            "name": "attio",
+            "name": "crm",
             "transport": "stdio",
             "command": "python3",
-            "args": ["/opt/ops-evals/mcp/attio/server.py", "--db", "/var/lib/attio/state.db"],
+            "args": ["/opt/ops-evals/mcp/crm/server.py", "--db", "/var/lib/ops-evals-crm/state.sqlite3"],
         }
     ]
+
+    rendered_default_users = render_task_toml(agent_timeout_sec=60, agent_user=None, verifier_user=None)
+    parsed_no_user = tomllib.loads(rendered_default_users)
+    assert "user" not in parsed_no_user["agent"]
+    assert "user" not in parsed_no_user["verifier"]
+
+    with pytest.raises(ValueError, match="agent_user"):
+        render_task_toml(agent_timeout_sec=60, agent_user="")
 
     with pytest.raises(ValueError, match="only local stdio"):
         validate_mcp_server(McpServerSpec(name="bad", command="python3", transport="sse"))
@@ -233,3 +244,127 @@ def test_parser_disambiguates_same_basename_skills_and_blocks_symlinks(tmp_path:
     assert by_id["t-v2"].profile_id == "v2"
     assert "escape.txt" not in by_id["t-v1"].artifacts
     assert "verifier/trial-artifacts.json" in by_id["t-v1"].artifacts
+
+
+def test_non_root_dockerfiles_and_parser_failure_classification_and_trajectory_safety(tmp_path: Path):
+    assert "groupadd --gid 10001 opsagent" in HARBOR_BASE_DOCKERFILE
+    assert "useradd --uid 10001 --gid 10001 --create-home --shell /bin/bash opsagent" in HARBOR_BASE_DOCKERFILE
+    assert "chown -R opsagent:opsagent /workspace /output /var/log/ops-evals-mcp" in HARBOR_BASE_DOCKERFILE
+    for df in (JUDGE_DOCKERFILE, JUDGE_TOOL_DOCKERFILE):
+        assert "chmod -R a+rX,a-w" in df
+        assert df.rstrip().endswith("USER opsagent\nWORKDIR /workspace")
+
+    p_high = validate_profile({"id": "c-high", "agent": "codex", "model": "openai/gpt-5.4", "reasoning_effort": "high"})
+    p_low = validate_profile({"id": "c-low", "agent": "codex", "model": "openai/gpt-5.4", "reasoning_effort": "low"})
+    job_dir = tmp_path / "harbor-jobs" / "candidates"
+    outside_traj = tmp_path / "outside-trajectory.json"
+    outside_traj.write_text('{"steps": []}\n', encoding="utf-8")
+
+    # 1) Valid trajectory + EnvironmentStartTimeoutError (must be infra_error, status=failed)
+    t1 = job_dir / "t1"
+    (t1 / "agent").mkdir(parents=True)
+    (t1 / "agent" / "trajectory.json").write_text(
+        json.dumps(
+            {
+                "schema_version": "ATIF-v1.7",
+                "steps": [
+                    {
+                        "step_id": 1,
+                        "source": "agent",
+                        "reasoning_effort": "high",
+                        "reasoning_content": "checking state",
+                        "message": "ok",
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    (t1 / "result.json").write_text(
+        json.dumps(
+            {
+                "task_name": "case-a",
+                "trial_name": "t1",
+                "config": {"task": {"path": "/tmp/tasks/case-a"}, "agent": compile_agent_config(p_high)},
+                "exception_info": {"exception_type": "EnvironmentStartTimeoutError"},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # 2) Symlinked trajectory.json + AgentTimeoutError (must be timeout)
+    t2 = job_dir / "t2"
+    (t2 / "agent").mkdir(parents=True)
+    (t2 / "agent" / "trajectory.json").symlink_to(outside_traj)
+    (t2 / "result.json").write_text(
+        json.dumps(
+            {
+                "task_name": "case-a",
+                "trial_name": "t2",
+                "config": {"task": {"path": "/tmp/tasks/case-a"}, "agent": compile_agent_config(p_low)},
+                "exception_info": {"exception_type": "AgentTimeoutError"},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # 3) Missing trial + NonZeroAgentExitCodeError (agent_error)
+    p_err = validate_profile(
+        {"id": "c-err", "agent": "claude-code", "model": "anthropic/claude-sonnet-4-6", "reasoning_effort": "medium"}
+    )
+    t3 = job_dir / "t3"
+    t3.mkdir(parents=True)
+    (t3 / "result.json").write_text(
+        json.dumps(
+            {
+                "task_name": "case-a",
+                "trial_name": "t3",
+                "config": {"task": {"path": "/tmp/tasks/case-a"}, "agent": compile_agent_config(p_err)},
+                "exception_info": {"exception_type": "NonZeroAgentExitCodeError"},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    p_missing = validate_profile({"id": "c-miss", "agent": "nop"})
+    plan_trials = [
+        {"trial_id": "tr-1", "case_id": "case-a", "profile_id": "c-high", "repetition": 1},
+        {"trial_id": "tr-2", "case_id": "case-a", "profile_id": "c-low", "repetition": 1},
+        {"trial_id": "tr-3", "case_id": "case-a", "profile_id": "c-err", "repetition": 1},
+        {"trial_id": "tr-4", "case_id": "case-a", "profile_id": "c-miss", "repetition": 1},
+    ]
+    records = parse_job_results(
+        plan_trials,
+        {"c-high": p_high, "c-low": p_low, "c-err": p_err, "c-miss": p_missing},
+        job_dir,
+        relative_root=tmp_path,
+    )
+    by_id = {r.trial_id: r for r in records}
+
+    assert by_id["tr-1"].status == "failed"
+    assert by_id["tr-1"].failure_category == "infra_error"
+    assert by_id["tr-1"].requested_effort == "high"
+    assert by_id["tr-1"].observed_effort == "high"
+    assert by_id["tr-1"].trace_summary is not None
+    assert by_id["tr-1"].trace_summary["available"] is True
+
+    assert by_id["tr-2"].status == "timeout"
+    assert by_id["tr-2"].failure_category == "timeout"
+    assert by_id["tr-2"].trajectory_path is None
+    assert by_id["tr-2"].trace_summary is None
+
+    assert by_id["tr-3"].status == "failed"
+    assert by_id["tr-3"].failure_category == "agent_error"
+
+    assert by_id["tr-4"].status == "failed"
+    assert by_id["tr-4"].failure == "harbor_trial_missing"
+    assert by_id["tr-4"].failure_category == "infra_error"
+
+    class _Dummy(EvaluationSuite):
+        workflow = "dummy"
+
+    extracted = _Dummy().extract_trial_artifacts({"id": "case-a"}, by_id["tr-1"])
+    assert extracted["failure_category"] == "infra_error"
+    assert extracted["requested_effort"] == "high"
+    assert extracted["observed_effort"] == "high"
+    assert extracted["trace_summary"]["agent_step_count"] == 1

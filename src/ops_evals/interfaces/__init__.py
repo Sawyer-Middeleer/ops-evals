@@ -1,8 +1,9 @@
 """Pluggable tool-surface adapters (InterfacePack) and stdlib stdio MCP replicas."""
 
-from .attio_mcp.pack import AttioMcpPack
 from .base import InterfaceBundle, InterfacePack
-from .gdrive_mcp.pack import GdriveMcpPack
+from .crm.pack import CrmPack
+from .drive.pack import DrivePack
+from .email.pack import EmailPack
 from .local_files import LocalFilesPack
 
-__all__ = ["AttioMcpPack", "GdriveMcpPack", "InterfaceBundle", "InterfacePack", "LocalFilesPack"]
+__all__ = ["CrmPack", "DrivePack", "EmailPack", "InterfaceBundle", "InterfacePack", "LocalFilesPack"]

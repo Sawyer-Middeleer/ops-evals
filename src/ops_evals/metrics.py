@@ -9,7 +9,10 @@ from decimal import Decimal, InvalidOperation
 from statistics import median
 from typing import Any
 
+from .primitives import digest
+
 DEFAULT_COST_RATIOS: tuple[float, ...] = (2.0, 5.0, 10.0, 20.0, 50.0, 200.0)
+EFFORT_ORDER: tuple[str, ...] = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
 
 
 def distribution(values: list) -> dict[str, Any]:
@@ -511,3 +514,168 @@ def compare_profiles(
         "baseline_profile_id": baseline_profile_id,
         "profiles": profiles_out,
     }
+
+
+def _effort_sort_key(effort: str | None) -> tuple[int, str]:
+    if effort is None:
+        return (-1, "")
+    try:
+        return (EFFORT_ORDER.index(effort), effort)
+    except ValueError:
+        return (len(EFFORT_ORDER), effort)
+
+
+def _dominates(a: dict[str, Any], b: dict[str, Any]) -> bool:
+    """Return True if point a strictly dominates point b (max success_rate, min cost & latency)."""
+    a_sr, b_sr = a.get("success_rate"), b.get("success_rate")
+    if a_sr is None or b_sr is None:
+        return False
+    eps = 1e-12
+    if a_sr < b_sr - eps:
+        return False
+    sr_gt = a_sr > b_sr + eps
+
+    a_cost, b_cost = a.get("cost_per_solved_task_usd"), b.get("cost_per_solved_task_usd")
+    if a_cost is not None and b_cost is not None:
+        if a_cost > b_cost + eps:
+            return False
+        cost_lt = a_cost < b_cost - eps
+    elif a_cost is not None and b_cost is None and (b.get("passed") or 0) == 0:
+        cost_lt = True
+    elif a_cost is None and b_cost is not None:
+        return False
+    else:
+        cost_lt = False
+
+    a_ms, b_ms = a.get("median_elapsed_ms"), b.get("median_elapsed_ms")
+    if a_ms is not None and b_ms is not None:
+        if a_ms > b_ms + eps:
+            return False
+        ms_lt = a_ms < b_ms - eps
+    elif a_ms is None and b_ms is not None:
+        return False
+    else:
+        ms_lt = False
+
+    return sr_gt or cost_lt or ms_lt
+
+
+def effort_curves(
+    by_profile: dict[str, dict[str, Any]],
+    profile_specs: dict[str, dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    """Group profile metrics into ordered reasoning-effort curves with Pareto frontier IDs."""
+    groups: dict[tuple[str, str | None, str], list[dict[str, Any]]] = defaultdict(list)
+    specs = profile_specs or {}
+    for pid in sorted(by_profile):
+        m = by_profile[pid]
+        spec = specs.get(pid) or {}
+        agent = str(spec.get("agent") or "unknown")
+        model = spec.get("model")
+        tags = spec.get("tags") or {}
+        raw_sv = tags.get("skill_variant")
+        if isinstance(raw_sv, str) and raw_sv.strip():
+            skill_key = raw_sv.strip()
+        else:
+            skills = tuple(spec.get("skills") or ())
+            prompt_tpl = spec.get("prompt_template")
+            if not skills and prompt_tpl is None:
+                skill_key = "default"
+            else:
+                skill_key = digest({"skills": list(skills), "prompt_template": prompt_tpl})[:12]
+
+        effort_info = m.get("effort") or {}
+        req_effort = effort_info["requested"] if "requested" in effort_info else spec.get("reasoning_effort")
+        obs_efforts = list(effort_info.get("observed") or ())
+        if "confirmed" in effort_info:
+            confirmed = effort_info["confirmed"]
+        else:
+            confirmed = True if req_effort is None else None
+
+        rel = m.get("reliability") or {}
+        pass_at_1 = (rel.get("pass_at_k") or {}).get("1")
+        pow_keys = sorted((rel.get("pass_pow_k") or {}).keys(), key=int)
+        max_k_key = pow_keys[-1] if pow_keys else None
+        pass_pow_k_exact = (rel.get("pass_pow_k") or {}).get(max_k_key, {}).get("exact") if max_k_key else None
+
+        chk = m.get("checklists") or {}
+        trials_with_chk = chk.get("trials_with_checklist") or 0
+        checklist_all_items_rate = (chk["all_items_passed"] / trials_with_chk) if trials_with_chk else None
+        item_rates = [
+            item.get("pass_rate")
+            for item in (chk.get("items") or {}).values()
+            if isinstance(item, dict) and item.get("pass_rate") is not None
+        ]
+        checklist_mean_item_pass_rate = (sum(item_rates) / len(item_rates)) if item_rates else None
+
+        total_usd_dec = _complete_usd(m)
+        total_usd = float(total_usd_dec) if total_usd_dec is not None else None
+        cost_per_solved = m.get("cost_per_solved_task_usd")
+        if cost_per_solved is None:
+            cost_per_solved = _usd_per_pass(total_usd_dec, int(m.get("passed") or 0))
+
+        tokens_map = (m.get("accounting") or {}).get("tokens") or {}
+        in_tok = tokens_map.get("input_tokens") or {}
+        out_tok = tokens_map.get("output_tokens") or {}
+        if (
+            in_tok.get("complete")
+            and out_tok.get("complete")
+            and in_tok.get("known_subtotal") is not None
+            and out_tok.get("known_subtotal") is not None
+        ):
+            total_tokens = int(in_tok["known_subtotal"]) + int(out_tok["known_subtotal"])
+        else:
+            total_tokens = None
+
+        point: dict[str, Any] = {
+            "profile_id": pid,
+            "requested_effort": req_effort,
+            "observed_efforts": obs_efforts,
+            "effort_confirmed": confirmed,
+            "planned": m.get("planned"),
+            "completed": m.get("completed"),
+            "completed_coverage": m.get("completed_coverage"),
+            "passed": m.get("passed"),
+            "success_rate": m.get("success_rate"),
+            "pass_at_1": pass_at_1,
+            "pass_pow_k_exact": pass_pow_k_exact,
+            "checklist_all_items_rate": checklist_all_items_rate,
+            "checklist_mean_item_pass_rate": checklist_mean_item_pass_rate,
+            "median_elapsed_ms": (m.get("timing_ms") or {}).get("median"),
+            "total_usd": total_usd,
+            "cost_per_solved_task_usd": cost_per_solved,
+            "total_tokens": total_tokens,
+        }
+        rc = m.get("risk_coverage")
+        if isinstance(rc, dict):
+            overall_rc = rc.get("overall") or {}
+            tier1_rc = rc.get("tier_1") or {}
+            point["selective_risk"] = overall_rc.get("selective_risk")
+            point["coverage"] = overall_rc.get("coverage")
+            point["tier1_silent_errors"] = tier1_rc.get("silent_errors")
+            point["constraints_passed"] = rc.get("constraints_passed")
+
+        groups[(agent, model, skill_key)].append(point)
+
+    curves: list[dict[str, Any]] = []
+    for agent, model, skill_key in sorted(groups, key=lambda item: (item[0], item[1] or "", item[2])):
+        points = sorted(
+            groups[(agent, model, skill_key)],
+            key=lambda p: (_effort_sort_key(p["requested_effort"]), p["profile_id"]),
+        )
+        pareto_ids = [
+            p["profile_id"]
+            for p in points
+            if p.get("success_rate") is not None
+            and not any(_dominates(other, p) for other in points if other["profile_id"] != p["profile_id"])
+        ]
+        curves.append(
+            {
+                "agent": agent,
+                "model": model,
+                "skill_variant": skill_key,
+                "points": points,
+                "pareto_frontier_profile_ids": pareto_ids,
+            }
+        )
+    return curves

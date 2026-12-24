@@ -2,31 +2,23 @@
   "schema_version": 2,
   "id": "sales-procurement-model-effort",
   "workflow": "sales-procurement",
-  "interface": "local-files",
-  "baseline_profile_id": "opus-high",
-  "profiles": [
-    {
-      "id": "opus-high",
-      "agent": "claude-code",
-      "model": "anthropic/claude-opus-4-6",
-      "reasoning_effort": "high",
-      "tags": { "model": "opus", "effort": "high" }
-    },
-    {
-      "id": "sonnet-high",
-      "agent": "claude-code",
-      "model": "anthropic/claude-sonnet-4-6",
-      "reasoning_effort": "high",
-      "tags": { "model": "sonnet", "effort": "high" }
-    },
-    {
-      "id": "sonnet-medium",
-      "agent": "claude-code",
-      "model": "anthropic/claude-sonnet-4-6",
-      "reasoning_effort": "medium",
-      "tags": { "model": "sonnet", "effort": "medium" }
-    }
-  ],
+  "interface": "drive",
+  "baseline_profile_id": "opus__high",
+  "matrix": {
+    "models": [
+      {
+        "id": "opus",
+        "agent": "claude-code",
+        "model": "anthropic/claude-opus-4-6"
+      },
+      {
+        "id": "sonnet",
+        "agent": "claude-code",
+        "model": "anthropic/claude-sonnet-4-6"
+      }
+    ],
+    "efforts": ["low", "medium", "high"]
+  },
   "repetitions": 3,
   "seed": 42,
   "timeout_seconds": 180,

@@ -17,26 +17,44 @@ def render_task_toml(
     *,
     agent_timeout_sec: int,
     verifier_timeout_sec: int = 60,
+    agent_user: str | None = "opsagent",
+    verifier_user: str | None = "root",
     cpus: int = 1,
     memory_mb: int = 1024,
     storage_mb: int = 2048,
     mcp_servers: tuple[McpServerSpec, ...] = (),
 ) -> str:
     """Emit a Harbor 0.28.x task.toml (schema_version 1.4) including [[environment.mcp_servers]]."""
+    for label, user in (("agent_user", agent_user), ("verifier_user", verifier_user)):
+        if user is not None and (not isinstance(user, str) or not user.strip() or "\n" in user or "\r" in user):
+            raise ValueError(f"{label} must be a single-line nonempty username or None")
+
     lines = [
         'schema_version = "1.4"',
         "",
         "[verifier]",
         f"timeout_sec = {float(verifier_timeout_sec)}",
-        "",
-        "[agent]",
-        f"timeout_sec = {float(agent_timeout_sec)}",
-        "",
-        "[environment]",
-        f"cpus = {int(cpus)}",
-        f"memory_mb = {int(memory_mb)}",
-        f"storage_mb = {int(storage_mb)}",
     ]
+    if verifier_user is not None:
+        lines.append(f"user = {_toml_str(verifier_user)}")
+    lines.extend(
+        [
+            "",
+            "[agent]",
+            f"timeout_sec = {float(agent_timeout_sec)}",
+        ]
+    )
+    if agent_user is not None:
+        lines.append(f"user = {_toml_str(agent_user)}")
+    lines.extend(
+        [
+            "",
+            "[environment]",
+            f"cpus = {int(cpus)}",
+            f"memory_mb = {int(memory_mb)}",
+            f"storage_mb = {int(storage_mb)}",
+        ]
+    )
     seen_names: set[str] = set()
     for raw_server in mcp_servers:
         server = validate_mcp_server(raw_server)

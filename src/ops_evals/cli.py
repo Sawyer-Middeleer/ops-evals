@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 import uuid
 from collections.abc import Mapping
@@ -23,11 +24,12 @@ from .harbor import (
     validate_profile,
     validate_user_agent,
 )
-from .metrics import compare_profiles
+from .metrics import compare_profiles, effort_curves
 from .planning import plan_experiment
 from .primitives import read_json, save_json
 from .registry import InterfaceRegistry, SuiteRegistry, discover_interfaces, discover_suites
 from .reporting import summarize, write_summary
+from .validation import validate_suite
 
 
 def _resolve_interface(suite, experiment: dict, interfaces: InterfaceRegistry):
@@ -268,6 +270,14 @@ def _grade(suite, plan, results, snapshot: Path | None, out: Path, args, card, p
     return grades
 
 
+def _validate_fail_under(value: float | None) -> float | None:
+    if value is None:
+        return None
+    if not math.isfinite(value) or not (0.0 <= value <= 1.0):
+        raise ValueError("--fail-under must be a finite float in 0.0..1.0")
+    return value
+
+
 def _harbor_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--env", choices=("modal", "docker"), default="modal", help="Harbor execution sandbox")
     parser.add_argument("--harbor-bin", default="harbor", help="Path to Harbor 0.28.x CLI binary")
@@ -281,6 +291,15 @@ def _parser(campaigns: Mapping[str, Any]) -> argparse.ArgumentParser:
         campaign.register(sub, name)
 
     sub.add_parser("suites", help="List discovered evaluation suites and interfaces")
+
+    validate = sub.add_parser(
+        "validate",
+        help="Validate suite dataset invariants, zero label leakage, and deterministic oracle/nop grading",
+    )
+    validate.add_argument("--workflow", required=True)
+    validate.add_argument("--interface", help="Interface ID (defaults to suite default_interface)")
+    validate.add_argument("--dataset", type=Path, help="Dataset path (defaults to suite default_dataset_path)")
+    validate.add_argument("--snapshot", type=Path, help="Snapshot path (defaults to suite default_snapshot_path)")
 
     snapshot = sub.add_parser("snapshot", help="Export immutable inputs for a workflow")
     snapshot.add_argument("--workflow", required=True)
@@ -296,12 +315,22 @@ def _parser(campaigns: Mapping[str, Any]) -> argparse.ArgumentParser:
         command.add_argument("--out", required=True, type=Path)
         if name == "run":
             _harbor_arguments(command)
+            command.add_argument(
+                "--fail-under",
+                type=float,
+                help="Exit 2 after reporting if totals.success_rate is missing or below threshold (0.0..1.0)",
+            )
 
     grade = sub.add_parser("grade", help="Grade saved outputs without rerunning candidates")
     grade.add_argument("--run", required=True, type=Path)
     grade.add_argument("--out", required=True, type=Path)
     grade.add_argument("--rejudge", action="store_true", help="Re-run Harbor LLM judge tasks on saved outputs")
     _harbor_arguments(grade)
+    grade.add_argument(
+        "--fail-under",
+        type=float,
+        help="Exit 2 after reporting if totals.success_rate is missing or below threshold (0.0..1.0)",
+    )
 
     review = sub.add_parser("review", help="Import human judgments against exact saved artifacts")
     review.add_argument("--run", required=True, type=Path)
@@ -312,6 +341,11 @@ def _parser(campaigns: Mapping[str, Any]) -> argparse.ArgumentParser:
     compare.add_argument("--run", type=Path, help="Single run directory containing summary.json")
     compare.add_argument(
         "--baseline", help="Baseline profile ID (required when comparing within a run without default)"
+    )
+    compare.add_argument(
+        "--effort-curves",
+        action="store_true",
+        help="Emit effort curves (and Pareto frontier) from --run without requiring a baseline profile",
     )
     compare.add_argument("--baseline-run", type=Path, help="Baseline run directory for cross-run comparison")
     compare.add_argument("--candidate-run", type=Path, help="Candidate run directory for cross-run comparison")
@@ -325,18 +359,29 @@ def _compare_command(args, suites: SuiteRegistry) -> dict[str, Any]:
         summary = read_json(args.run / "summary.json")
         plan = (summary.get("evidence") or {}).get("plan") or {}
         exp = plan.get("experiment") or {}
+        profile_specs = {p["id"]: p for p in exp.get("profiles", []) if isinstance(p, dict) and "id" in p}
+        curves = summary.get("effort_curves")
+        if curves is None:
+            curves = effort_curves(summary["by_profile"], profile_specs)
+        if args.effort_curves:
+            return {"effort_curves": curves}
         baseline_id = args.baseline or exp.get("baseline_profile_id")
         if not baseline_id:
             raise ValueError("--baseline is required when summary.json has no baseline_profile_id")
         suite = suites.get(exp["workflow"]) if exp.get("workflow") in suites.names() else None
-        profile_specs = {p["id"]: p for p in exp.get("profiles", []) if isinstance(p, dict) and "id" in p}
-        return compare_profiles(
+        compared = compare_profiles(
             summary["by_profile"],
             summary["trials"],
             baseline_profile_id=baseline_id,
             profile_specs=profile_specs,
             suite_compare=getattr(suite, "compare_metrics", None) if suite else None,
         )
+        if curves:
+            compared["effort_curves"] = curves
+        return compared
+
+    if args.effort_curves:
+        raise ValueError("--effort-curves requires --run")
 
     if args.baseline_run is None or args.candidate_run is None:
         raise ValueError("compare requires either --run or both --baseline-run and --candidate-run")
@@ -423,7 +468,23 @@ def _regrade(args, suite, origin, plan, results, prior):
     return _grade(suite, plan, results, snapshot, args.out, args, card, prior, run_llm=bool(args.rejudge))
 
 
+def _validate_command(args, *, suites: SuiteRegistry, interfaces: InterfaceRegistry) -> dict[str, Any]:
+    suite = suites.get(args.workflow)
+    iface_id = args.interface or suite.default_interface
+    if iface_id not in suite.interfaces:
+        raise ValueError(
+            f"workflow {suite.workflow!r} does not support interface {iface_id!r}; supported: {list(suite.interfaces)}"
+        )
+    interface = interfaces.get(iface_id) if iface_id in interfaces.names() else None
+    dataset_path = args.dataset if args.dataset is not None else suite.default_dataset_path()
+    if dataset_path is None:
+        raise ValueError(f"workflow {suite.workflow!r} has no default dataset; pass --dataset")
+    snapshot_path = args.snapshot if args.snapshot is not None else suite.default_snapshot_path()
+    return validate_suite(suite, dataset=dataset_path, snapshot=snapshot_path, interface=interface)
+
+
 def _command(args, *, suites: SuiteRegistry, interfaces: InterfaceRegistry, campaigns: Mapping[str, Any]):
+    _validate_fail_under(getattr(args, "fail_under", None))
     if args.command in campaigns:
         return campaigns[args.command].command(args)
     if args.command == "suites":
@@ -441,6 +502,8 @@ def _command(args, *, suites: SuiteRegistry, interfaces: InterfaceRegistry, camp
             ],
             "interfaces": [{"id": reg.id, "distribution": reg.distribution} for reg in interfaces.list()],
         }
+    if args.command == "validate":
+        return _validate_command(args, suites=suites, interfaces=interfaces)
     if args.command == "snapshot":
         return suites.get(args.workflow).snapshot(args.source, args.revision, args.out)
     if args.command == "plan":
@@ -487,6 +550,14 @@ def main(
         print(f"Evaluation command failed: {exc}", file=sys.stderr)
         return 1
     print(json.dumps(result, ensure_ascii=False))
+    if args.command == "validate" and not result.get("passed", False):
+        return 1
+    fail_under = getattr(args, "fail_under", None)
+    if fail_under is not None:
+        summary_data = read_json(Path(result["summary"]))
+        success_rate = (summary_data.get("totals") or {}).get("success_rate")
+        if success_rate is None or success_rate < fail_under:
+            return 2
     return 0
 
 
