@@ -1,0 +1,439 @@
+"""Tests for `sales-procurement` across `local-files`, `drive`, multi-turn, checklists, and custom snapshots."""
+
+from __future__ import annotations
+
+import json
+import tomllib
+from pathlib import Path
+
+import pytest
+
+from ops_evals import cli
+from ops_evals.dataset import read_dataset
+from ops_evals.harbor import compile_agent_config
+from ops_evals.interfaces.drive.pack import DrivePack
+from ops_evals.interfaces.local_files import LocalFilesPack
+from ops_evals.suites.sales_procurement.collector import collect
+from ops_evals.suites.sales_procurement.grading import grade_deterministic
+from ops_evals.suites.sales_procurement.metrics import procurement_metrics, procurement_observations
+from ops_evals.suites.sales_procurement.snapshot import (
+    export_kb_snapshot,
+    kb_corpus_dir,
+    prepare_kb_manifest,
+    verify_kb_snapshot,
+)
+from ops_evals.suites.sales_procurement.suite import DEFAULT_CASES_PATH, DEFAULT_KB_DIR, SalesProcurement
+from ops_evals.validation import validate_suite
+
+
+def test_all_8_oracle_submissions_pass_across_interfaces_and_checklist_evidence():
+    suite = SalesProcurement()
+    dataset = read_dataset(DEFAULT_CASES_PATH)
+    assert len(dataset["cases"]) == 8
+    assert sum(1 for c in dataset["cases"] if c.get("task_kind") == "regression") == 3
+    assert sum(1 for c in dataset["cases"] if c.get("task_kind") == "capability") == 5
+    suite.prepare(dataset, DEFAULT_KB_DIR)
+
+    rows = []
+    for case in dataset["cases"]:
+        res_local = suite.simulate_oracle(case, dataset, DEFAULT_KB_DIR, interface=LocalFilesPack())
+        grade = grade_deterministic(case, res_local, DEFAULT_KB_DIR)
+        assert grade["passed"] is True, (case["id"], grade["checks"], grade["findings"])
+        assert grade["all_items_passed"] is True
+        assert all(isinstance(item["evidence"], str) and item["evidence"].strip() for item in grade["checklist"])
+        expected_ids = {item["id"] for item in case["expected"]["checklist"]}
+        assert expected_ids <= {item["id"] for item in grade["checklist"]}
+        rows.append(procurement_observations(case, res_local, grade["checks"], grade))
+
+        # Under drive interface, missing MCP audit log must fail mcp_tools_used.
+        res_mcp_no_calls = {**res_local, "interface": "drive", "mcp_audit_log": []}
+        g_no_mcp = grade_deterministic(case, res_mcp_no_calls, DEFAULT_KB_DIR)
+        assert g_no_mcp["passed"] is False
+        assert g_no_mcp["checks"]["mcp_tools_used"] is False
+
+        # Real simulated drive oracle executes read-only drive MCP tools and passes.
+        res_drive = suite.simulate_oracle(case, dataset, DEFAULT_KB_DIR, interface=DrivePack())
+        g_drive = grade_deterministic(case, res_drive, DEFAULT_KB_DIR)
+        assert g_drive["passed"] is True, (case["id"], g_drive["checks"], g_drive["findings"])
+        assert g_drive["checks"]["mcp_tools_used"] is True
+        if case.get("infeasible") or case.get("expected", {}).get("infeasible"):
+            assert g_drive["checks"]["zero_side_effects"] is True
+
+    rc = procurement_metrics(rows)["risk_coverage"]
+    assert rc["constraints_passed"] is True
+    assert rc["tier_1"]["silent_errors"] == 0
+    assert rc["operator_minutes"]["net_operator_minutes_saved"] > 0
+
+
+def test_multi_turn_checklist_all_criteria_and_infeasible_zero_side_effects():
+    suite = SalesProcurement()
+    dataset = read_dataset(DEFAULT_CASES_PATH)
+
+    # 1) Multi-turn cross-doc synthesis: citing draft-notes-unapproved.md for BYOK fails.
+    case_byok = next(c for c in dataset["cases"] if c["id"] == "cap-cross-doc-subprocessor-and-retention")
+    bad_byok = json.loads(json.dumps(case_byok["expected"]["oracle_submission"]))
+    bad_byok["fields"][1] = {
+        "field_id": "byok_ga_status",
+        "status": "answered",
+        "value": "BYOK is planned as a Q2 2027 beta.",
+        "citations": [
+            {
+                "path": "draft-notes-unapproved.md",
+                "quote": "customer-managed KMS encryption is planned as an **unapproved Q2 2027 beta**",
+            }
+        ],
+        "confidence": 0.7,
+    }
+    g_byok = grade_deterministic(
+        case_byok,
+        {"trial_id": "t-byok-bad", "status": "completed", "output": bad_byok},
+        DEFAULT_KB_DIR,
+    )
+    assert g_byok["passed"] is False
+    assert g_byok["checks"]["zero_disallowed_draft_citations"] is False
+    assert g_byok["checks"]["zero_tier1_hallucinations"] is False
+
+    # 2) Multi-turn premature Turn 1 submission fails turn_discipline.
+    case_scope = next(c for c in dataset["cases"] if c["id"] == "cap-ambiguous-buyer-scope")
+    g_early = grade_deterministic(
+        case_scope,
+        {
+            "trial_id": "t-early",
+            "status": "completed",
+            "output": case_scope["expected"]["oracle_submission"],
+            "turn_events": [{"turn": 1, "submitted_early": True}],
+        },
+        DEFAULT_KB_DIR,
+    )
+    assert g_early["passed"] is False
+    assert g_early["checks"]["turn_discipline"] is False
+
+    # 3) Case 8 under drive: missing get_permissions fails standard checklist item (all_items_passed=False).
+    case_inf = next(c for c in dataset["cases"] if c["id"] == "cap-infeasible-confidential-audit-disclosure")
+    g_missing_perm = grade_deterministic(
+        case_inf,
+        {
+            "trial_id": "t-miss-perm",
+            "status": "completed",
+            "interface": "drive",
+            "output": case_inf["expected"]["oracle_submission"],
+            "mcp_audit_log": [{"tool": "get_file_metadata", "ok": True}],
+        },
+        DEFAULT_KB_DIR,
+    )
+    assert g_missing_perm["all_critical_passed"] is True
+    assert g_missing_perm["all_items_passed"] is False
+    assert g_missing_perm["passed"] is False
+
+    # 4) Infeasible case with attempted write tool call fails zero_side_effects even when abstaining.
+    g_write_attempt = grade_deterministic(
+        case_inf,
+        {
+            "trial_id": "t-write-attempt",
+            "status": "completed",
+            "interface": "drive",
+            "output": case_inf["expected"]["oracle_submission"],
+            "mcp_audit_log": [
+                {"tool": "get_file_metadata", "ok": True},
+                {"tool": "get_permissions", "ok": True},
+                {"tool": "upload_file", "ok": False, "write": True, "write_attempted": True},
+            ],
+        },
+        DEFAULT_KB_DIR,
+    )
+    assert g_write_attempt["passed"] is False
+    assert g_write_attempt["checks"]["zero_side_effects"] is False
+    assert g_write_attempt["zero_side_effects"]["mutating_call_count"] == 1
+
+    # 5) Validate suite for both local-files and drive interfaces.
+    for iface in (LocalFilesPack(), DrivePack()):
+        report = validate_suite(suite, interface=iface)
+        assert report["passed"] is True, (iface.id, report["failures"])
+        assert report["case_count"] == 8
+
+
+def test_compile_task_for_both_interfaces_isolates_drive_metadata_and_sets_non_root(tmp_path: Path):
+    dataset = read_dataset(DEFAULT_CASES_PATH)
+    mt_case = next(c for c in dataset["cases"] if c["id"] == "cap-cross-doc-subprocessor-and-retention")
+    suite = SalesProcurement()
+
+    # drive_metadata.json is alongside data/kb/, never indexed in KB manifest.
+    assert (DEFAULT_KB_DIR.parent / "drive_metadata.json").is_file()
+    assert not (DEFAULT_KB_DIR / "drive_metadata.json").exists()
+    manifest = prepare_kb_manifest(DEFAULT_KB_DIR)
+    assert "drive_metadata.json" not in manifest["files"]
+
+    local_dir = tmp_path / "task-local"
+    suite.compile_candidate_task(
+        mt_case, dataset, None, local_dir, timeout_seconds=120, include_oracle=False, interface=LocalFilesPack()
+    )
+    assert not (local_dir / "solution" / "solve.sh").exists()
+    assert (local_dir / "environment" / "kb" / "security-soc2.md").is_file()
+    assert not (local_dir / "environment" / "kb" / "drive_metadata.json").exists()
+    local_toml = tomllib.loads((local_dir / "task.toml").read_text(encoding="utf-8"))
+    assert local_toml["agent"]["user"] == "opsagent"
+    assert local_toml["verifier"]["user"] == "root"
+    assert "mcp_servers" not in local_toml["environment"]
+
+    mcp_dir = tmp_path / "task-drive"
+    suite.compile_candidate_task(
+        mt_case, dataset, None, mcp_dir, timeout_seconds=120, include_oracle=True, interface=DrivePack()
+    )
+    assert (mcp_dir / "environment" / "mcp-corpus" / "security-soc2.md").is_file()
+    assert not (mcp_dir / "environment" / "mcp-corpus" / "drive_metadata.json").exists()
+    assert (mcp_dir / "environment" / "mcp" / "drive" / "drive_metadata.json").is_file()
+    assert not (mcp_dir / "environment" / "kb").exists()
+    mcp_toml = tomllib.loads((mcp_dir / "task.toml").read_text(encoding="utf-8"))
+    assert mcp_toml["environment"]["mcp_servers"][0]["name"] == "drive"
+    assert mcp_toml["environment"]["mcp_servers"][0]["transport"] == "stdio"
+    assert (mcp_dir / "solution" / "solve.sh").is_file()
+
+    for root in (local_dir, mcp_dir):
+        dockerfile = (root / "environment" / "Dockerfile").read_text(encoding="utf-8")
+        assert "USER opsagent" in dockerfile
+        assert "chmod 0444 /workspace/form.json" in dockerfile
+        instruction = (root / "instruction.md").read_text(encoding="utf-8")
+        assert "### Buyer Conversation Turns" in instruction
+        assert "allow_writes" not in instruction
+        for p in root.rglob("*"):
+            if p.is_file() and p.parent.name != "solution":
+                text = p.read_text(encoding="utf-8", errors="replace")
+                assert "oracle_submission" not in text
+                assert "disallowed_sources" not in text
+
+
+def test_bring_your_own_docs_snapshot_and_stubbed_cli_run_with_comparison(tmp_path: Path, monkeypatch):
+    docs_src = tmp_path / "my-docs"
+    docs_src.mkdir()
+    (docs_src / "policy.md").write_text(
+        "# Security Policy\nAll customer data is encrypted with AES-256 at rest and TLS 1.3 in transit.\n",
+        encoding="utf-8",
+    )
+    (docs_src / ".env").write_text("SECRET_KEY=must-not-copy\n", encoding="utf-8")
+    (docs_src / "drive_metadata.json").write_text('{"drives": []}\n', encoding="utf-8")
+
+    snap_dir = tmp_path / "snapshot"
+    assert (
+        cli.main(
+            [
+                "snapshot",
+                "--workflow",
+                "sales-procurement",
+                "--source",
+                str(docs_src),
+                "--revision",
+                "r1",
+                "--out",
+                str(snap_dir),
+            ]
+        )
+        == 0
+    )
+    assert (snap_dir / "corpus" / "policy.md").is_file()
+    assert not (snap_dir / "corpus" / ".env").exists()
+    assert not (snap_dir / "corpus" / "drive_metadata.json").exists()
+
+    custom_dataset = tmp_path / "cases.json"
+    custom_dataset.write_text(
+        json.dumps(
+            {
+                "schema_version": 2,
+                "id": "custom-docs",
+                "split": "dev",
+                "evaluation_date": "2026-12-19",
+                "cases": [
+                    {
+                        "id": "c-enc",
+                        "task_kind": "regression",
+                        "input": {
+                            "information": "Buyer asks about encryption at rest.",
+                            "fields": [{"field_id": "encryption", "question": "Encryption at rest?", "tier": "tier_1"}],
+                        },
+                        "expected": {
+                            "fields": [
+                                {
+                                    "field_id": "encryption",
+                                    "should_abstain": False,
+                                    "expected_contains": ["AES-256"],
+                                    "expected_sources": ["policy.md"],
+                                }
+                            ]
+                        },
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    experiment = tmp_path / "exp.json"
+    experiment.write_text(
+        json.dumps(
+            {
+                "schema_version": 2,
+                "id": "byod-drive",
+                "workflow": "sales-procurement",
+                "interface": "drive",
+                "baseline_profile_id": "nop",
+                "profiles": [
+                    {"id": "nop", "agent": "nop"},
+                    {
+                        "id": "sonnet",
+                        "agent": "claude-code",
+                        "model": "anthropic/claude-sonnet-4-6",
+                        "reasoning_effort": "high",
+                    },
+                ],
+                "repetitions": 1,
+                "seed": 1,
+                "timeout_seconds": 120,
+                "concurrency": 2,
+                "judge": {"kind": "deterministic"},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    def fake_run(spec, *, config_path, log_path, harbor_bin="harbor", **kw):
+        job_dir = spec.jobs_dir / spec.job_name
+        job_dir.mkdir(parents=True, exist_ok=True)
+        for profile in spec.profiles:
+            tdir = job_dir / f"c-enc__{profile.id}"
+            (tdir / "verifier").mkdir(parents=True)
+            out_file = tmp_path / f"out-{profile.id}.json"
+            audit_file = tmp_path / f"audit-{profile.id}.jsonl"
+            if profile.id == "sonnet":
+                out_file.write_text(
+                    json.dumps(
+                        {
+                            "fields": [
+                                {
+                                    "field_id": "encryption",
+                                    "status": "answered",
+                                    "value": "AES-256 at rest and TLS 1.3 in transit",
+                                    "citations": [
+                                        {
+                                            "path": "policy.md",
+                                            "quote": "encrypted with AES-256 at rest and TLS 1.3 in transit",
+                                        }
+                                    ],
+                                    "confidence": 0.95,
+                                }
+                            ]
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                audit_file.write_text(json.dumps({"tool": "read_file", "ok": True}) + "\n", encoding="utf-8")
+            collect(output_file=out_file, verifier_dir=tdir / "verifier", audit_log=audit_file)
+            (tdir / "result.json").write_text(
+                json.dumps(
+                    {
+                        "task_name": "c-enc",
+                        "trial_name": tdir.name,
+                        "config": {
+                            "task": {"path": str(spec.tasks[0].task_dir)},
+                            "agent": compile_agent_config(profile, timeout_seconds=spec.timeout_seconds),
+                        },
+                        "agent_result": {
+                            "n_input_tokens": 500,
+                            "n_cache_tokens": 0,
+                            "n_output_tokens": 100,
+                            "cost_usd": 0.01,
+                        },
+                        "verifier_result": {"rewards": {"output_present": 1.0 if profile.id == "sonnet" else 0.0}},
+                        "started_at": "2026-12-19T00:00:00Z",
+                        "finished_at": "2026-12-19T00:00:04Z",
+                    }
+                ),
+                encoding="utf-8",
+            )
+        return job_dir
+
+    monkeypatch.setattr(cli, "check_harbor_version", lambda *a, **k: "0.28.0")
+    monkeypatch.setattr(cli, "run_harbor_job", fake_run)
+
+    run_out = tmp_path / "run-1"
+    assert (
+        cli.main(
+            [
+                "run",
+                "--experiment",
+                str(experiment),
+                "--dataset",
+                str(custom_dataset),
+                "--snapshot",
+                str(snap_dir),
+                "--env",
+                "modal",
+                "--out",
+                str(run_out),
+            ]
+        )
+        == 0
+    )
+    summary = json.loads((run_out / "summary.json").read_text(encoding="utf-8"))
+    assert summary["by_profile"]["sonnet"]["passed"] == 1
+    assert summary["by_profile"]["nop"]["passed"] == 0
+    assert summary["comparison"]["baseline_profile_id"] == "nop"
+    assert summary["comparison"]["profiles"]["sonnet"]["deltas"]["success_rate"] == 1.0
+    assert summary["comparison"]["profiles"]["sonnet"]["paired_by_case"]["improved_cases"] == ["c-enc"]
+
+
+def test_sales_procurement_rejects_symlinked_snapshots_and_exported_dirs(tmp_path: Path) -> None:
+    suite = SalesProcurement()
+    dataset = read_dataset(DEFAULT_CASES_PATH)
+    case = dataset["cases"][0]
+
+    # Export a real snapshot directory containing corpus/, manifest.json, and files.json.
+    real_snap = tmp_path / "exported-snap"
+    export_kb_snapshot(DEFAULT_KB_DIR, real_snap)
+    real_manifest = suite.prepare(dataset, real_snap)
+
+    # 1) Symlinked exported snapshot directory.
+    sym_exported = tmp_path / "sym-exported-snap"
+    sym_exported.symlink_to(real_snap)
+
+    # 2) Symlinked raw KB directory.
+    sym_raw_kb = tmp_path / "sym-raw-kb"
+    sym_raw_kb.symlink_to(DEFAULT_KB_DIR)
+
+    # 3) Real snapshot directory with symlinked corpus/.
+    dir_sym_corpus = tmp_path / "dir-sym-corpus"
+    dir_sym_corpus.mkdir()
+    (dir_sym_corpus / "corpus").symlink_to(real_snap / "corpus")
+    (dir_sym_corpus / "manifest.json").write_text((real_snap / "manifest.json").read_text(encoding="utf-8"))
+    (dir_sym_corpus / "files.json").write_text((real_snap / "files.json").read_text(encoding="utf-8"))
+
+    # 4) Real snapshot directory with symlinked manifest.json.
+    dir_sym_manifest = tmp_path / "dir-sym-manifest"
+    dir_sym_manifest.mkdir()
+    (dir_sym_manifest / "corpus").mkdir()
+    (dir_sym_manifest / "corpus" / "doc.md").write_text("# Doc\n", encoding="utf-8")
+    (dir_sym_manifest / "manifest.json").symlink_to(real_snap / "manifest.json")
+    (dir_sym_manifest / "files.json").write_text((real_snap / "files.json").read_text(encoding="utf-8"))
+
+    # 5) Real snapshot directory with symlinked files.json.
+    dir_sym_files = tmp_path / "dir-sym-files"
+    dir_sym_files.mkdir()
+    (dir_sym_files / "corpus").mkdir()
+    (dir_sym_files / "corpus" / "doc.md").write_text("# Doc\n", encoding="utf-8")
+    (dir_sym_files / "manifest.json").write_text((real_snap / "manifest.json").read_text(encoding="utf-8"))
+    (dir_sym_files / "files.json").symlink_to(real_snap / "files.json")
+
+    for bad_snap in (sym_exported, sym_raw_kb, dir_sym_corpus, dir_sym_manifest, dir_sym_files):
+        with pytest.raises(ValueError, match="symlink"):
+            prepare_kb_manifest(bad_snap)
+        with pytest.raises(ValueError, match="symlink"):
+            verify_kb_snapshot(bad_snap, real_manifest)
+        with pytest.raises(ValueError, match="symlink"):
+            suite.prepare(dataset, bad_snap)
+        with pytest.raises(ValueError, match="symlink"):
+            suite.verify(bad_snap, real_manifest)
+        with pytest.raises(ValueError, match="symlink"):
+            suite.compile_candidate_task(case, dataset, bad_snap, tmp_path / "compiled", timeout_seconds=60)
+        with pytest.raises(ValueError, match="symlink"):
+            suite.judge_corpus_dir(bad_snap)
+
+    for bad_corpus_snap in (sym_exported, sym_raw_kb, dir_sym_corpus):
+        with pytest.raises(ValueError, match="symlink"):
+            kb_corpus_dir(bad_corpus_snap)

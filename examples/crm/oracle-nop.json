@@ -1,0 +1,16 @@
+{
+  "schema_version": 2,
+  "id": "crm-oracle-nop",
+  "workflow": "crm",
+  "interface": "crm",
+  "baseline_profile_id": "nop",
+  "profiles": [
+    { "id": "oracle", "agent": "oracle" },
+    { "id": "nop", "agent": "nop" }
+  ],
+  "repetitions": 1,
+  "seed": 42,
+  "timeout_seconds": 120,
+  "concurrency": 4,
+  "judge": { "kind": "deterministic" }
+}

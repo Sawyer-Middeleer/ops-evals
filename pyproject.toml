@@ -1,0 +1,47 @@
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[project]
+name = "ops-evals"
+version = "0.1.0"
+description = "Harbor-backed evaluation harness and tool-faithful benchmarks for real-world operations workflows"
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.11"
+dependencies = [
+  "jsonschema>=4.20,<5",
+  "pyyaml>=6.0,<7",
+]
+
+[dependency-groups]
+dev = [
+  "pytest>=8.0",
+  "ruff>=0.11",
+]
+
+[project.scripts]
+ops-evals = "ops_evals.cli:main"
+
+[project.entry-points."ops_evals.suites"]
+sales-procurement = "ops_evals.suites.sales_procurement.suite:SalesProcurement"
+crm = "ops_evals.suites.crm.suite:CrmSuite"
+
+[project.entry-points."ops_evals.interfaces"]
+local-files = "ops_evals.interfaces.local_files:LocalFilesPack"
+drive = "ops_evals.interfaces.drive.pack:DrivePack"
+crm = "ops_evals.interfaces.crm.pack:CrmPack"
+email = "ops_evals.interfaces.email.pack:EmailPack"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/ops_evals"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]

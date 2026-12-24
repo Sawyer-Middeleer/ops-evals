@@ -1,0 +1,27 @@
+{
+  "schema_version": 2,
+  "id": "sales-procurement-model-effort",
+  "workflow": "sales-procurement",
+  "interface": "drive",
+  "baseline_profile_id": "opus__high",
+  "matrix": {
+    "models": [
+      {
+        "id": "opus",
+        "agent": "claude-code",
+        "model": "anthropic/claude-opus-4-6"
+      },
+      {
+        "id": "sonnet",
+        "agent": "claude-code",
+        "model": "anthropic/claude-sonnet-4-6"
+      }
+    ],
+    "efforts": ["low", "medium", "high"]
+  },
+  "repetitions": 3,
+  "seed": 42,
+  "timeout_seconds": 180,
+  "concurrency": 4,
+  "judge": { "kind": "deterministic" }
+}
