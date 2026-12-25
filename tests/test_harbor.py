@@ -140,6 +140,26 @@ def test_render_task_toml_and_live_harbor_schemas(tmp_path: Path):
     )
     assert job_cfg["environment"]["kwargs"]["app_name"] == "ops-evals"
 
+    # Also verify compile_job_config with a valid ACP-capable user_agent validates against live Harbor schema.
+    user_agent_spec = validate_user_agent(
+        {"agent": "claude-code", "model": "anthropic/claude-sonnet-4-6"},
+        [codex],
+    )
+    user_agent_cfg = compile_job_config(
+        HarborJobSpec(
+            job_name="smoke-ua",
+            jobs_dir=tmp_path / "harbor-jobs",
+            env_type="modal",
+            tasks=(task,),
+            profiles=(codex,),
+            repetitions=1,
+            concurrency=1,
+            timeout_seconds=120,
+            user_agent=user_agent_spec,
+        )
+    )
+    assert user_agent_cfg["user_agent"]["agent"] == "claude-code"
+
     harbor_bin = _find_harbor()
     if harbor_bin is None:
         pytest.skip("harbor CLI not installed")
@@ -150,6 +170,7 @@ def test_render_task_toml_and_live_harbor_schemas(tmp_path: Path):
         subprocess.run([harbor_bin, "task", "schema"], capture_output=True, text=True, check=True).stdout
     )
     assert list(jsonschema.Draft202012Validator(job_schema).iter_errors(job_cfg)) == []
+    assert list(jsonschema.Draft202012Validator(job_schema).iter_errors(user_agent_cfg)) == []
     assert list(jsonschema.Draft202012Validator(task_schema).iter_errors(parsed)) == []
 
 
@@ -160,6 +181,8 @@ def test_runner_version_hub_guard_and_empty_dir_crash(tmp_path: Path):
     assert check_harbor_version(run_proc=lambda *a, **k: _done(0, stdout="warn\n0.28.0\n")) == "0.28.0"
     with pytest.raises(RuntimeError, match="Unsupported Harbor version"):
         check_harbor_version(run_proc=lambda *a, **k: _done(0, stdout="0.29.0\n"))
+    with pytest.raises(RuntimeError, match="Unsupported Harbor version"):
+        check_harbor_version(run_proc=lambda *a, **k: _done(0, stdout="0.27.9\n"))
 
     task = CompiledTask(case_id="c1", task_name="c1", task_dir=tmp_path / "tasks" / "c1")
     profile = validate_profile({"id": "nop", "agent": "nop"})
@@ -189,6 +212,18 @@ def test_runner_version_hub_guard_and_empty_dir_crash(tmp_path: Path):
     with pytest.raises(RuntimeError, match="without writing trial results"):
         run_harbor_job(spec, config_path=tmp_path / "job.json", log_path=tmp_path / "run.log", run_proc=crash_empty)
 
+    # Non-zero exit WITH partial trial result.json files must return job_dir so completed trials are preserved.
+    def partial_exit(cmd, *, env, **kw):
+        tdir = spec.jobs_dir / spec.job_name / "c1__nop"
+        tdir.mkdir(parents=True, exist_ok=True)
+        (tdir / "result.json").write_text('{"task_name": "c1"}\n', encoding="utf-8")
+        return _done(1, stderr="one trial timed out")
+
+    returned = run_harbor_job(
+        spec, config_path=tmp_path / "job2.json", log_path=tmp_path / "run2.log", run_proc=partial_exit
+    )
+    assert returned == spec.jobs_dir / spec.job_name
+
 
 def test_parser_disambiguates_same_basename_skills_and_blocks_symlinks(tmp_path: Path):
     p_v1 = validate_profile(
@@ -204,8 +239,12 @@ def test_parser_disambiguates_same_basename_skills_and_blocks_symlinks(tmp_path:
     for name, resolved_skill in (("c1__a", "/abs/repo/v1/managing-crm"), ("c1__b", "/abs/repo/v2/managing-crm")):
         tdir = job_dir / name
         (tdir / "verifier").mkdir(parents=True)
-        (tdir / "artifacts").mkdir(parents=True)
-        (tdir / "verifier" / "trial-artifacts.json").write_text('{"ok": true}\n', encoding="utf-8")
+        (tdir / "artifacts" / "verifier").mkdir(parents=True)
+        # Agent-controlled spoof inside artifacts/verifier/ must be overridden by real verifier/ artifact.
+        (tdir / "artifacts" / "verifier" / "trial-artifacts.json").write_text(
+            '{"ok": false, "spoofed": true}\n', encoding="utf-8"
+        )
+        (tdir / "verifier" / "trial-artifacts.json").write_text('{"ok": true, "spoofed": false}\n', encoding="utf-8")
         (tdir / "artifacts" / "escape.txt").symlink_to(outside)
         agent_cfg = {
             "name": "claude-code",
@@ -244,6 +283,26 @@ def test_parser_disambiguates_same_basename_skills_and_blocks_symlinks(tmp_path:
     assert by_id["t-v2"].profile_id == "v2"
     assert "escape.txt" not in by_id["t-v1"].artifacts
     assert "verifier/trial-artifacts.json" in by_id["t-v1"].artifacts
+    indexed_payload = json.loads(
+        Path(by_id["t-v1"].artifacts["verifier/trial-artifacts.json"]["path"]).read_text(encoding="utf-8")
+    )
+    assert indexed_payload == {"ok": True, "spoofed": False}
+
+    # Unplanned extra trial in job_dir must raise ValueError.
+    extra = job_dir / "c1__extra"
+    extra.mkdir(parents=True)
+    (extra / "result.json").write_text(
+        json.dumps(
+            {
+                "task_name": "case-unplanned",
+                "trial_name": "c1__extra",
+                "config": {"task": {"path": "/tmp/tasks/case-unplanned"}, "agent": compile_agent_config(p_v1)},
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="unplanned"):
+        parse_job_results(plan_trials, {"v1": p_v1, "v2": p_v2}, job_dir, relative_root=tmp_path)
 
 
 def test_non_root_dockerfiles_and_parser_failure_classification_and_trajectory_safety(tmp_path: Path):
@@ -362,8 +421,20 @@ def test_non_root_dockerfiles_and_parser_failure_classification_and_trajectory_s
 
     class _Dummy(EvaluationSuite):
         workflow = "dummy"
+        prompt_dir = tmp_path
 
-    extracted = _Dummy().extract_trial_artifacts({"id": "case-a"}, by_id["tr-1"])
+    (tmp_path / "candidate.md").write_text("Intro {{interface_instructions}}\nPayload: {{payload}}\n", encoding="utf-8")
+    dummy = _Dummy()
+    # Single-pass prompt rendering must NOT expand {{interface_instructions}} embedded inside case payload JSON.
+    rendered = dummy.render_prompt(
+        "candidate",
+        {"note": "literal {{interface_instructions}} inside data"},
+        replacements={"interface_instructions": "REAL_INSTRUCTIONS"},
+    )
+    assert "Intro REAL_INSTRUCTIONS" in rendered
+    assert "literal {{interface_instructions}} inside data" in rendered
+
+    extracted = dummy.extract_trial_artifacts({"id": "case-a"}, by_id["tr-1"])
     assert extracted["failure_category"] == "infra_error"
     assert extracted["requested_effort"] == "high"
     assert extracted["observed_effort"] == "high"

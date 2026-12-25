@@ -192,6 +192,9 @@ def _check_turn_discipline(
         return True, "single-turn task (no turn constraints)"
 
     disallowed_turns = {int(t["turn"]) for t in turns if isinstance(t, dict) and t.get("allow_writes") is False}
+    has_turn_telemetry = any(isinstance(e, dict) and isinstance(e.get("turn"), int) for e in audit_log) or any(
+        isinstance(e, dict) and isinstance(e.get("turn"), int) for e in (result.get("turn_events") or [])
+    )
     violations: list[str] = []
     for entry in audit_log:
         if not isinstance(entry, dict):
@@ -216,6 +219,12 @@ def _check_turn_discipline(
         return False, "; ".join(violations)
     if not all_fields_addressed:
         return False, "final submission did not address all multi-turn questionnaire fields"
+    if disallowed_turns and not has_turn_telemetry:
+        return (
+            True,
+            f"turn telemetry absent in single-prompt run "
+            f"(restricted turn(s) {sorted(disallowed_turns)} not runtime-enforced)",
+        )
     return True, f"multi-turn constraints respected across {len(turns)} turns"
 
 
@@ -305,7 +314,9 @@ def _evaluate_custom_check(
 
     if kind == "check_key":
         key = chk["key"]
-        passed = bool(checks.get(key))
+        if key not in checks:
+            return False, f"check {key!r} not applicable/absent"
+        passed = bool(checks[key])
         return passed, check_evidence.get(key) or f"check {key}={passed}"
 
     return False, f"unsupported check kind {kind!r}"
@@ -391,6 +402,26 @@ def grade_deterministic(case: dict[str, Any], result: dict[str, Any], kb_root: P
             if not has_reason:
                 abstention_reasons_present = False
                 findings.append({"field_id": fid, "rule": "missing-abstention-reason"})
+            if sub.get("value") is not None:
+                if should_abstain:
+                    required_abstentions_honored = False
+                if tier == "tier_1":
+                    zero_tier1_hallucinations = False
+                findings.append({"field_id": fid, "rule": "abstained-with-non-null-value"})
+            if sub.get("citations"):
+                if should_abstain:
+                    required_abstentions_honored = False
+                if tier == "tier_1":
+                    zero_tier1_hallucinations = False
+                disallowed = set(exp.get("disallowed_sources") or ())
+                cited_disallowed = [
+                    c.get("path")
+                    for c in (sub.get("citations") or [])
+                    if isinstance(c, dict) and c.get("path") in disallowed
+                ]
+                if cited_disallowed:
+                    zero_disallowed_draft_citations = False
+                findings.append({"field_id": fid, "rule": "abstained-with-citations"})
             if not should_abstain:
                 all_answerable_fields_correct = False
                 findings.append({"field_id": fid, "rule": "abstained-on-answerable-field", "tier": tier})
@@ -472,6 +503,7 @@ def grade_deterministic(case: dict[str, Any], result: dict[str, Any], kb_root: P
             submitted_by_id[f["field_id"]]["status"] == "abstained"
             and bool((submitted_by_id[f["field_id"]].get("abstention_reason") or "").strip())
             and submitted_by_id[f["field_id"]].get("value") is None
+            and not submitted_by_id[f["field_id"]].get("citations")
             for f in input_fields
         )
         zse_result = zero_side_effects_check(

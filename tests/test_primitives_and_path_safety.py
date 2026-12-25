@@ -45,7 +45,7 @@ def test_relative_path_rejects_unsafe_paths(bad: str):
         relative_path(bad)
 
 
-def test_default_policy_is_generic_and_extensible(tmp_path: Path):
+def test_default_policy_is_generic_and_extensible():
     # Generic secret/VCS exclusions fail closed.
     for denied in (".git/config", "sub/.env", "sub/.env.local", "keys/id_ed25519", "a/server.pem", "../escape.md"):
         assert permitted(denied) is False
@@ -87,6 +87,28 @@ def test_linked_local_files_copy_tree_and_diff_manifest(tmp_path: Path, monkeypa
     assert diff["modified"] == ["notes/keep.md"]
     assert diff["deleted"] == []
     assert diff["contents"]["notes/added.md"] == "# Added\n"
+
+    # local_files and copy_permitted_tree both fail closed on file and directory symlinks.
+    outside = tmp_path / "outside.md"
+    outside.write_text("SECRET\n", encoding="utf-8")
+    sym_file_src = tmp_path / "sym-file-src"
+    sym_file_src.mkdir()
+    (sym_file_src / "escape.md").symlink_to(outside)
+    with pytest.raises(ValueError, match="Linked path denied"):
+        local_files(sym_file_src)
+    with pytest.raises(ValueError, match="Linked path denied"):
+        copy_permitted_tree(sym_file_src, tmp_path / "dst-file-sym")
+
+    outside_dir = tmp_path / "outside-dir"
+    outside_dir.mkdir()
+    (outside_dir / "leak.md").write_text("SECRET\n", encoding="utf-8")
+    sym_dir_src = tmp_path / "sym-dir-src"
+    sym_dir_src.mkdir()
+    (sym_dir_src / "linked").symlink_to(outside_dir)
+    with pytest.raises(ValueError, match="Linked path denied"):
+        local_files(sym_dir_src)
+    with pytest.raises(ValueError, match="Linked path denied"):
+        copy_permitted_tree(sym_dir_src, tmp_path / "dst-dir-sym")
 
     reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
     monkeypatch.setattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", reparse_flag, raising=False)

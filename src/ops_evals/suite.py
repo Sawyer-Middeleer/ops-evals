@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from functools import cached_property
 from pathlib import Path
 from typing import Any, ClassVar
 
 from .grading import deterministic_grade, judge_request
 from .harbor import CompiledTask, HarborTrialRecord, render_task_toml, write_task_files
-from .path_safety import copy_permitted_tree
+from .path_safety import copy_permitted_tree, linked
 from .primitives import digest, read_json
 
 ENGINE_ROOT = Path(__file__).resolve().parent
@@ -108,21 +109,51 @@ class EvaluationSuite:
     default_judge: ClassVar[str] = "deterministic"
     judge_dimensions: ClassVar[tuple[str, ...]] = ()
     dataset_fields: ClassVar[tuple[str, ...]] = ()
+    _prompts_override_dir: Path | None = None
+
+    def set_prompts_dir(self, prompts_dir: Path | None) -> None:
+        """Override built-in starter prompts with an external directory of `.md` prompt templates."""
+        self.__dict__.pop("prompts", None)
+        if prompts_dir is None:
+            self._prompts_override_dir = None
+            return
+        raw = Path(prompts_dir)
+        if linked(raw):
+            raise ValueError(f"prompts_dir must not be a symlink: {raw}")
+        if not raw.is_dir():
+            raise ValueError(f"prompts_dir must be an existing directory: {raw}")
+        md_files = sorted(raw.glob("*.md"))
+        if not md_files:
+            raise ValueError(f"prompts_dir contains no .md prompt templates: {raw}")
+        for md in md_files:
+            if linked(md):
+                raise ValueError(f"Prompt template must not be a symlink: {md}")
+        self._prompts_override_dir = raw.resolve()
 
     @cached_property
     def prompts(self) -> dict[str, str]:
-        if not self.prompt_dir.is_dir():
-            return {}
-        return {path.stem: path.read_text(encoding="utf-8") for path in sorted(self.prompt_dir.glob("*.md"))}
+        loaded: dict[str, str] = {}
+        if self.prompt_dir.is_dir():
+            for path in sorted(self.prompt_dir.glob("*.md")):
+                if not linked(path):
+                    loaded[path.stem] = path.read_text(encoding="utf-8")
+        override = self._prompts_override_dir
+        if override is not None:
+            for path in sorted(override.glob("*.md")):
+                if linked(path):
+                    raise ValueError(f"Prompt template must not be a symlink: {path}")
+                loaded[path.stem] = path.read_text(encoding="utf-8")
+        return loaded
 
     def render_prompt(self, name: str, payload: dict, *, replacements: dict[str, str] | None = None) -> str:
         template = self.prompts[name]
         if template.count("{{payload}}") != 1:
             raise ValueError(f"{name} prompt requires exactly one payload placeholder")
-        rendered = template.replace("{{payload}}", json.dumps(payload, ensure_ascii=False, allow_nan=False))
+        mapping: dict[str, str] = {"{{payload}}": json.dumps(payload, ensure_ascii=False, allow_nan=False)}
         for key, value in (replacements or {}).items():
-            rendered = rendered.replace("{{" + key + "}}", value)
-        return rendered
+            mapping["{{" + key + "}}"] = value
+        pattern = re.compile("|".join(re.escape(token) for token in mapping))
+        return pattern.sub(lambda match: mapping[match.group(0)], template)
 
     def revisions(self, harbor_version: str = "0.28.x", *, interface: Any = None) -> dict[str, str]:
         """Compute content-addressed revisions safely across installed external distributions."""

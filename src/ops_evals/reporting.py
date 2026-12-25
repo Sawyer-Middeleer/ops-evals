@@ -22,7 +22,7 @@ from .metrics import (
     reliability_summary,
 )
 
-__all__ = ["distribution", "summarize", "write_summary"]
+__all__ = ["summarize", "write_summary"]
 
 
 def _trace_diagnostics(rows: list[dict[str, Any]]) -> dict[str, Any]:

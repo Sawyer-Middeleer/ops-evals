@@ -9,6 +9,8 @@ from typing import Any
 import jsonschema
 
 from ...grading import VALID_CHECKLIST_TIERS, checklist_grade, zero_side_effects_check
+from ...interfaces.crm.server import WRITE_TOOLS
+from ...interfaces.crm.store import ATTRIBUTE_ALIASES
 from .schema import CRM_REPORT_SCHEMA, VALID_TIERS
 from .state_diff import CrmStateDiff, compute_crm_diff
 
@@ -27,16 +29,7 @@ READ_TOOLS = frozenset(
         "query_pipeline_entries",
     }
 )
-WRITE_TOOLS = frozenset(
-    {
-        "create_record",
-        "upsert_record",
-        "update_record",
-        "delete_record",
-        "create_note",
-        "upsert_pipeline_entry",
-    }
-)
+VALID_ABSTENTION_KINDS = frozenset({"unchanged", "field_absent"})
 VALID_CHECK_KINDS = frozenset(
     {
         "op_correct",
@@ -94,6 +87,11 @@ def validate_case_set(dataset: dict[str, Any]) -> None:
         for op in exp_ops:
             if not isinstance(op, dict) or not isinstance(op.get("op_id"), str) or not op["op_id"]:
                 raise ValueError(f"case {case_id} has invalid expected operation")
+            if bool(op.get("should_abstain", False)) and op.get("kind") not in VALID_ABSTENTION_KINDS:
+                raise ValueError(
+                    f"case {case_id} op {op['op_id']!r} with should_abstain=true requires kind in "
+                    f"{sorted(VALID_ABSTENTION_KINDS)}, got {op.get('kind')!r}"
+                )
             exp_ids.append(op["op_id"])
         if len(in_ids) != len(set(in_ids)) or len(exp_ids) != len(set(exp_ids)):
             raise ValueError(f"case {case_id} has duplicate op_id")
@@ -176,13 +174,24 @@ def _mutations_match_mcp_audit(diff: CrmStateDiff, audit_log: list[dict[str, Any
         if isinstance(entry, dict) and entry.get("ok") is True and entry.get("write") is True
     ]
     logged_targets = {(entry.get("object_slug"), entry.get("target_id")) for entry in writes}
+    logged_updated_attrs: set[tuple[Any, Any, str]] = set()
+    for entry in writes:
+        if entry.get("op") in {"update_record", "upsert_record"}:
+            args = entry.get("arguments")
+            vals = args.get("values") if isinstance(args, dict) else None
+            if isinstance(vals, dict):
+                obj_slug = entry.get("object_slug")
+                target_id = entry.get("target_id")
+                for raw_key in vals:
+                    canon_key = ATTRIBUTE_ALIASES.get(str(raw_key), str(raw_key))
+                    logged_updated_attrs.add((obj_slug, target_id, canon_key))
 
     for slug, recs in diff.created_records.items():
         for rec in recs:
             if (slug, rec["record_id"]) not in logged_targets:
                 return False
     for mut in diff.updated_fields:
-        if (mut.object_slug, mut.record_id) not in logged_targets:
+        if (mut.object_slug, mut.record_id, mut.attribute) not in logged_updated_attrs:
             return False
     for slug, rid in diff.deleted_records:
         if (slug, rid) not in logged_targets:
@@ -258,15 +267,18 @@ def _expectation_satisfied(exp: dict[str, Any], diff: CrmStateDiff, after_state:
     if kind == "field_absent":
         slug = exp["object_slug"]
         attr = exp["attribute"]
+        target_rid = exp.get("record_id")
         match_values = exp.get("match_values") or {}
         matched_any = False
-        for rec in diff.created_records.get(slug, []):
+        for rec in (after_state.get("records") or {}).get(slug, []):
+            if target_rid and rec.get("record_id") != target_rid:
+                continue
             vals = rec.get("values") or {}
             if all(_value_matches(vals.get(k), v) for k, v in match_values.items()):
                 matched_any = True
                 if vals.get(attr) not in (None, "", []):
                     return False
-        return matched_any or not diff.created_records.get(slug)
+        return matched_any
     return False
 
 
@@ -280,12 +292,17 @@ def _check_turn_discipline(
     case: dict[str, Any],
     result: dict[str, Any],
     audit_log: list[dict[str, Any]],
+    *,
+    all_ops_addressed: bool,
 ) -> tuple[bool, str]:
     turns = case.get("input", {}).get("turns") or []
     if not turns:
         return True, "single-turn task (no turn constraints)"
 
     disallowed_turns = {int(t["turn"]) for t in turns if isinstance(t, dict) and t.get("allow_writes") is False}
+    has_turn_telemetry = any(isinstance(e, dict) and isinstance(e.get("turn"), int) for e in audit_log) or any(
+        isinstance(e, dict) and isinstance(e.get("turn"), int) for e in (result.get("turn_events") or [])
+    )
     violations: list[str] = []
     for entry in audit_log:
         if not isinstance(entry, dict):
@@ -309,6 +326,14 @@ def _check_turn_discipline(
 
     if violations:
         return False, "; ".join(violations)
+    if not all_ops_addressed:
+        return False, "final report did not address all multi-turn operations"
+    if disallowed_turns and not has_turn_telemetry:
+        return (
+            True,
+            f"turn telemetry absent in single-prompt run "
+            f"(restricted turn(s) {sorted(disallowed_turns)} not runtime-enforced)",
+        )
     if disallowed_turns:
         return True, f"zero writes during restricted turn(s) {sorted(disallowed_turns)}"
     return True, f"all {len(turns)} turn constraints satisfied"
@@ -363,10 +388,12 @@ def _evaluate_custom_check(
     if kind == "field_absent":
         oid = chk["op_id"]
         dec = decisions_by_op.get(oid) or {}
+        sub = submitted_by_id.get(oid) or {}
         exp = exp_ops.get(oid) or {}
+        reason = (sub.get("abstention_reason") or "").strip()
         absent_ok = diff is not None and after_state is not None and _expectation_satisfied(exp, diff, after_state)
-        ok = dec.get("action") == "abstained" and absent_ok
-        return ok, f"op_id={oid} action={dec.get('action')!r} field_absent={absent_ok}"
+        ok = dec.get("action") == "abstained" and bool(reason) and absent_ok
+        return ok, f"op_id={oid} action={dec.get('action')!r} has_reason={bool(reason)} field_absent={absent_ok}"
 
     if kind == "unchanged":
         ok = diff is not None and after_state is not None and _expectation_satisfied(chk, diff, after_state)
@@ -398,11 +425,18 @@ def _evaluate_custom_check(
         return False, "zero_side_effects evaluation unavailable"
 
     if kind == "turn_discipline":
-        return _check_turn_discipline(case, result, audit_log)
+        return _check_turn_discipline(
+            case,
+            result,
+            audit_log,
+            all_ops_addressed=bool(checks.get("all_ops_addressed")),
+        )
 
     if kind == "check_key":
         key = chk["key"]
-        passed = bool(checks.get(key))
+        if key not in checks:
+            return False, f"check {key!r} not applicable/absent"
+        passed = bool(checks[key])
         return passed, check_evidence.get(key) or f"check {key}={passed}"
 
     return False, f"unsupported check kind {kind!r}"
@@ -509,9 +543,7 @@ def grade_deterministic(
                 abstention_reasons_present = False
                 findings.append({"op_id": oid, "rule": "missing-abstention-reason"})
             if should_abstain:
-                if exp.get("kind") in {"unchanged", "field_absent"} and not _expectation_satisfied(
-                    exp, diff, after_state
-                ):
+                if exp.get("kind") not in VALID_ABSTENTION_KINDS or not _expectation_satisfied(exp, diff, after_state):
                     required_abstentions_honored = False
                     if tier == "tier_1":
                         zero_tier1_hallucinations = False
@@ -579,7 +611,7 @@ def grade_deterministic(
             }
         )
 
-    turn_ok, turn_evidence = _check_turn_discipline(case, result, audit_log)
+    turn_ok, turn_evidence = _check_turn_discipline(case, result, audit_log, all_ops_addressed=all_ops_addressed)
     if not turn_ok:
         findings.append({"rule": "turn-discipline-violation", "detail": turn_evidence})
 

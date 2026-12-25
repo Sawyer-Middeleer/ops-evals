@@ -291,7 +291,16 @@ def test_drive_mcp_rejects_traversal_malformed_json_unknown_tools_and_symlinks(t
     )
     assert replies[0]["error"]["code"] == -32700
     assert replies[1]["result"]["isError"] is True
+    assert (
+        "unsafe path" in replies[1]["result"]["content"][0]["text"].lower()
+        or "invalid" in replies[1]["result"]["content"][0]["text"].lower()
+        or "not found" in replies[1]["result"]["content"][0]["text"].lower()
+    )
     assert replies[2]["result"]["isError"] is True
+    assert (
+        "not found" in replies[2]["result"]["content"][0]["text"].lower()
+        or "symlink" in replies[2]["result"]["content"][0]["text"].lower()
+    )
     assert replies[3]["error"]["code"] == -32602
 
 
@@ -327,3 +336,117 @@ def test_drive_and_local_files_packs_isolate_drive_metadata_and_set_non_root_per
     reg = discover_interfaces()
     assert {"local-files", "drive"} <= set(reg.names())
     assert isinstance(reg.get("drive"), DrivePack)
+
+
+def test_drive_staged_container_boot_isolated_permissions_and_bounds(tmp_path: Path) -> None:
+    corpus, meta_path = _seed_corpus(tmp_path, sidecar_inside_corpus=True)
+    # Add sources.json (must be excluded by both DrivePack and LocalFilesPack) and empty editors/viewers metadata.
+    (corpus / "sources.json").write_text('{"drives": []}\n', encoding="utf-8")
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    meta["files"]["security-soc2.md"]["permissions"]["editors"] = []
+    meta["files"]["security-soc2.md"]["permissions"]["viewers"] = []
+    meta_path.write_text(json.dumps(meta, indent=2), encoding="utf-8")
+
+    local_bundle = LocalFilesPack().prepare_bundle(corpus, case={}, dataset={})
+    assert "environment/kb/sources.json" not in local_bundle.extra_files
+
+    drive_bundle = DrivePack().prepare_bundle(corpus, case={}, dataset={})
+    assert "environment/mcp-corpus/sources.json" not in drive_bundle.extra_files
+    stage_root = tmp_path / "stage"
+    for rel, content in drive_bundle.extra_files.items():
+        dst = stage_root / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        if isinstance(content, bytes):
+            dst.write_bytes(content)
+        else:
+            dst.write_text(content, encoding="utf-8")
+
+    mcp_dir = stage_root / "environment" / "mcp" / "drive"
+    staged_corpus = stage_root / "environment" / "mcp-corpus"
+    audit_log = tmp_path / "isolated-drive.jsonl"
+    proc = subprocess.Popen(
+        [
+            sys.executable,
+            "-I",
+            str(mcp_dir / "server.py"),
+            "--corpus",
+            str(staged_corpus),
+            "--metadata",
+            str(mcp_dir / "drive_metadata.json"),
+            "--audit-log",
+            str(audit_log),
+        ],
+        cwd=tmp_path,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
+    for req in (
+        {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05"}},
+        {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+        {
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {"name": "get_permissions", "arguments": {"file_id_or_path": "security-soc2.md"}},
+        },
+        {
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {"name": "search_files", "arguments": {"query": "SOC", "folder": "../escape"}},
+        },
+        {
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": {"name": "read_file", "arguments": {"file_id_or_path": "security-soc2.md", "line_start": 0}},
+        },
+        {
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "tools/call",
+            "params": {"name": "search_files", "arguments": {"query": "SOC", "limit": True}},
+        },
+    ):
+        proc.stdin.write(json.dumps(req) + "\n")
+    proc.stdin.flush()
+    proc.stdin.close()
+    out = proc.stdout.read()
+    err = proc.stderr.read()
+    assert proc.wait(timeout=15) == 0, err
+    replies = {r["id"]: r for r in (json.loads(line) for line in out.splitlines() if line.strip())}
+    assert {t["name"] for t in replies[2]["result"]["tools"]} == EXPECTED_TOOLS
+    # Explicit empty editors/viewers preserved (PRUNE-005).
+    perms = json.loads(replies[3]["result"]["content"][0]["text"])
+    assert perms["editors"] == []
+    assert perms["viewers"] == []
+    # search_files rejects folder traversal (PRUNE-025) and positive_int rejects 0 / bool (PRUNE-026).
+    assert replies[4]["result"]["isError"] is True
+    assert "invalid folder path" in replies[4]["result"]["content"][0]["text"].lower()
+    assert replies[5]["result"]["isError"] is True
+    assert "line_start" in replies[5]["result"]["content"][0]["text"]
+    assert replies[6]["result"]["isError"] is True
+    assert "limit" in replies[6]["result"]["content"][0]["text"]
+
+    # Malformed or symlinked drive_metadata.json fails closed at startup (PRUNE-025).
+    bad_meta = tmp_path / "bad_meta.json"
+    bad_meta.write_text("{not-json", encoding="utf-8")
+    res_bad = subprocess.run(
+        [sys.executable, str(SERVER_SCRIPT), "--corpus", str(staged_corpus), "--metadata", str(bad_meta)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_bad.returncode != 0
+    sym_meta = tmp_path / "sym_meta.json"
+    sym_meta.symlink_to(meta_path)
+    res_sym = subprocess.run(
+        [sys.executable, str(SERVER_SCRIPT), "--corpus", str(staged_corpus), "--metadata", str(sym_meta)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_sym.returncode != 0

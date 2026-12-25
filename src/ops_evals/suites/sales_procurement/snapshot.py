@@ -4,10 +4,9 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from ...path_safety import DEFAULT_POLICY, copy_permitted_tree, file_manifest, linked
+from ...interfaces.base import KB_CORPUS_POLICY as KB_PATH_POLICY
+from ...path_safety import copy_permitted_tree, file_manifest, linked
 from ...primitives import digest, read_json, save_json
-
-KB_PATH_POLICY = DEFAULT_POLICY.extend(excluded_names=("drive_metadata.json", "sources.json"))
 
 
 def export_kb_snapshot(source: Path, out: Path) -> dict:

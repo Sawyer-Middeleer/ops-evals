@@ -8,21 +8,12 @@ from typing import Any
 
 try:
     from ops_evals.interfaces.email.store import EmailStore
-    from ops_evals.interfaces.mcp_stdio import StdioMcpServer
+    from ops_evals.interfaces.mcp_stdio import StdioMcpServer, positive_int
 except ImportError:
-    from mcp_stdio import StdioMcpServer  # type: ignore[no-redef]
+    from mcp_stdio import StdioMcpServer, positive_int  # type: ignore[no-redef]
     from store import EmailStore  # type: ignore[no-redef]
 
 WRITE_TOOLS = frozenset({"create_draft", "update_draft", "send_message", "apply_labels"})
-
-
-class _EmailMcpServer(StdioMcpServer):
-    """StdioMcpServer that marks both succeeded and failed write attempts in the audit log."""
-
-    def _append_audit(self, entry: dict[str, Any]) -> None:
-        if entry.get("tool") in WRITE_TOOLS and entry.get("ok") is False:
-            entry = {**entry, "write": True, "write_attempted": True, "op": entry["tool"]}
-        super()._append_audit(entry)
 
 
 def _audit_write(result: dict[str, Any], *, op: str) -> dict[str, Any]:
@@ -32,7 +23,7 @@ def _audit_write(result: dict[str, Any], *, op: str) -> dict[str, Any]:
 
 def build_server(db_path: Path, *, audit_log: Path | None = None) -> StdioMcpServer:
     store = EmailStore(db_path)
-    server = _EmailMcpServer(name="email", version="0.1.0", audit_log=audit_log)
+    server = StdioMcpServer(name="email", version="0.1.0", audit_log=audit_log, write_tools=WRITE_TOOLS)
 
     server.register_tool(
         name="list_folders",
@@ -60,7 +51,7 @@ def build_server(db_path: Path, *, audit_log: Path | None = None) -> StdioMcpSer
                 folder=str(a["folder"]) if a.get("folder") else None,
                 label=str(a["label"]) if a.get("label") else None,
                 from_addr=str(a["from_addr"]) if a.get("from_addr") else None,
-                limit=int(a.get("limit") or 20),
+                limit=positive_int(a.get("limit"), "limit", 20, maximum=100),
             )
         },
     )
@@ -79,7 +70,7 @@ def build_server(db_path: Path, *, audit_log: Path | None = None) -> StdioMcpSer
             "threads": store.list_threads(
                 folder=str(a["folder"]) if a.get("folder") else None,
                 label=str(a["label"]) if a.get("label") else None,
-                limit=int(a.get("limit") or 50),
+                limit=positive_int(a.get("limit"), "limit", 50, maximum=100),
             )
         },
     )
@@ -110,7 +101,7 @@ def build_server(db_path: Path, *, audit_log: Path | None = None) -> StdioMcpSer
             "type": "object",
             "properties": {"limit": {"type": "integer", "minimum": 1, "maximum": 100}},
         },
-        handler=lambda a: {"drafts": store.list_drafts(limit=int(a.get("limit") or 50))},
+        handler=lambda a: {"drafts": store.list_drafts(limit=positive_int(a.get("limit"), "limit", 50, maximum=100))},
     )
     server.register_tool(
         name="create_draft",

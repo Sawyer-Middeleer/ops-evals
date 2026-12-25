@@ -8,8 +8,15 @@ from pathlib import Path
 import pytest
 
 from ops_evals import cli
-from ops_evals.accounting import estimate_cost, normalize_harbor_usage
-from ops_evals.grading import checklist_grade, judge_grade, judge_request, zero_side_effects_check
+from ops_evals.accounting import estimate_cost, normalize_harbor_usage, summarize_usage
+from ops_evals.grading import (
+    artifact_digest,
+    checklist_grade,
+    judge_grade,
+    judge_request,
+    validate_human_reviews,
+    zero_side_effects_check,
+)
 from ops_evals.metrics import (
     EFFORT_ORDER,
     capability_vs_regression,
@@ -21,6 +28,7 @@ from ops_evals.metrics import (
     risk_coverage,
 )
 from ops_evals.planning import expand_matrix, plan_experiment
+from ops_evals.primitives import digest
 from ops_evals.registry import InterfaceRegistry, SuiteRegistry
 from ops_evals.reporting import summarize, write_summary
 from ops_evals.suite import EvaluationSuite
@@ -224,14 +232,51 @@ def test_core_metrics_invariants():
     )
     agg = checklist_summary(
         [
-            {"trial_id": "t1", "kind": "deterministic", "checklist": [{"id": "a", "tier": "critical", "passed": True}]},
+            {
+                "trial_id": "t1",
+                "kind": "deterministic",
+                "checklist": [{"id": "a", "tier": "critical", "passed": False}],
+            },
             {"trial_id": "t1", "kind": "llm", "checklist": [{"id": "b", "tier": "critical", "passed": False}]},
             {"trial_id": "t1", "kind": "deterministic", "checklist": [{"id": "a", "tier": "critical", "passed": True}]},
         ]
     )
     assert agg["all_critical_passed"] == 0
     assert set(agg["items"]) == {"a", "b"}
+    assert agg["items"]["a"]["known"] == 1
+    assert agg["items"]["a"]["passed"] == 1
+    assert agg["items"]["b"]["known"] == 1
+    assert agg["items"]["b"]["passed"] == 0
     assert judge_calibration([]) is None
+
+    # Non-empty judge calibration computes TPR, TNR, and Cohen's kappa accurately.
+    pairs = [
+        ("t1", True, True),
+        ("t2", True, True),
+        ("t3", True, False),
+        ("t4", False, False),
+        ("t5", False, False),
+    ]
+    cal_grades = []
+    for tid, human_ok, judge_ok in pairs:
+        cal_grades.append(
+            {"trial_id": tid, "artifact_digest": f"art-{tid}", "kind": "human", "status": "graded", "passed": human_ok}
+        )
+        cal_grades.append(
+            {"trial_id": tid, "artifact_digest": f"art-{tid}", "kind": "llm", "status": "graded", "passed": judge_ok}
+        )
+    cal = judge_calibration(cal_grades)
+    assert cal is not None
+    assert cal["paired_count"] == 5
+    assert cal["tpr"] == pytest.approx(2 / 3)
+    assert cal["tnr"] == pytest.approx(1.0)
+    assert cal["cohens_kappa"] == pytest.approx(0.6153846, rel=1e-4)
+
+    # summarize_usage with 0 expected records marks token completeness False (PRUNE-007).
+    empty_usage = summarize_usage([], 0)
+    assert empty_usage["expected_records"] == 0
+    assert empty_usage["estimated_usd"]["complete"] is False
+    assert all(bucket["complete"] is False for bucket in empty_usage["tokens"].values())
 
     rc_abstain = risk_coverage(
         [
@@ -686,3 +731,263 @@ def test_binary_checklist_all_criteria_and_zero_side_effects():
 
     z_mut = zero_side_effects_check(state_mutated=True, write_tool_calls=[], abstained_explicitly=True)
     assert z_mut["passed"] is False
+
+    # Duplicate checklist IDs in judge output must fail validation (PRUNE-023).
+    dup_exec = {
+        "status": "completed",
+        "output": {
+            "rationale": "r",
+            "evidence": ["e"],
+            "checklist": [
+                {"id": "crit", "passed": True, "evidence": "ok"},
+                {"id": "crit", "passed": False, "evidence": "dup"},
+                {"id": "std", "passed": True, "evidence": "ok"},
+            ],
+        },
+    }
+    jg_dup = judge_grade(req, dup_exec)
+    assert jg_dup["status"] == "error"
+    assert jg_dup["passed"] is None
+
+
+def test_rate_card_repricing_reviews_cross_run_compare_and_padded_skill_plan(tmp_path: Path, capsys) -> None:
+    # 1) Rate-card pricing with input_includes_cache and negative-overlap rejection.
+    card = {
+        "id": "test-card",
+        "effective_date": "2026-12-01",
+        "source_url": "https://example.com/rates",
+        "currency": "USD",
+        "models": {
+            "anthropic/claude-sonnet-4-6": {
+                "input_includes_cache": True,
+                "output_includes_thinking": False,
+                "rates_per_million": {
+                    "input_tokens": "3",
+                    "cache_read_tokens": "0.3",
+                    "output_tokens": "15",
+                },
+            }
+        },
+    }
+    usage = normalize_harbor_usage({"n_input_tokens": 1_000_000, "n_cache_tokens": 400_000, "n_output_tokens": 100_000})
+    priced = estimate_cost(usage, {"model": "anthropic/claude-sonnet-4-6"}, card)
+    # 600k uncached input ($1.80) + 400k cached ($0.12) + 100k output ($1.50) = $3.42
+    assert float(priced["estimated_usd"]) == pytest.approx(3.42)
+    assert priced["source"] == "rate_card"
+
+    bad_overlap_usage = normalize_harbor_usage({"n_input_tokens": 100, "n_cache_tokens": 500, "n_output_tokens": 10})
+    bad_priced = estimate_cost(bad_overlap_usage, {"model": "anthropic/claude-sonnet-4-6"}, card)
+    assert bad_priced["state"] == "unavailable"
+    assert bad_priced["estimated_usd"] is None
+
+    # 2) plan_experiment preserves validate_profile whitespace normalization (PRUNE-010).
+    skill_dir = tmp_path / "skills" / "v1"
+    skill_dir.mkdir(parents=True)
+    (skill_dir / "SKILL.md").write_text("# v1\n", encoding="utf-8")
+    suite = _DummySuite()
+    suite.source_dir = tmp_path
+    suite.prompt_dir = tmp_path
+    ds = {
+        "schema_version": 2,
+        "id": "ds",
+        "split": "dev",
+        "cases": [{"id": "c1", "task_kind": "regression", "input": {}, "expected": {}}],
+    }
+    padded_plan = plan_experiment(
+        {
+            "schema_version": 2,
+            "id": "pad",
+            "workflow": "dummy-ops",
+            "workflow_revision": "r1",
+            "grader_revision": "r1",
+            "runner": "harbor",
+            "profiles": [
+                {
+                    "id": "p1",
+                    "agent": "claude-code",
+                    "model": "  anthropic/claude-sonnet-4-6  ",
+                    "skills": ["  skills/v1  "],
+                    "tags": {"skill": "v1"},
+                }
+            ],
+            "repetitions": 1,
+            "seed": 1,
+            "timeout_seconds": 120,
+            "concurrency": 1,
+        },
+        ds,
+        {"digest": "a" * 64},
+        suite=suite,
+        skill_base_dir=tmp_path,
+    )
+    assert padded_plan["experiment"]["profiles"][0]["skills"] == ["skills/v1"]
+    assert padded_plan["experiment"]["profiles"][0]["model"] == "anthropic/claude-sonnet-4-6"
+    assert set(padded_plan["skill_digests"]) == {"skills/v1"}
+
+    # 3) cli grade --rate-card reprices prior LLM judges; cli review attaches calibrated human reviews;
+    #    cross-run cli compare preserves tags and rejects conflicting flags / dataset digest mismatch.
+    run_base = tmp_path / "run-base"
+    run_cand = tmp_path / "run-cand"
+    rate_card_file = tmp_path / "rates.json"
+    rate_card_file.write_text(json.dumps(card), encoding="utf-8")
+
+    def _seed_run(out_dir: Path, profile_id: str, tag_val: str, passed: bool, ds_digest: str = "d" * 64) -> str:
+        out_dir.mkdir(parents=True, exist_ok=True)
+        corpus_digest = digest({})
+        plan = {
+            "plan_id": f"plan-{profile_id}",
+            "dataset_digest": ds_digest,
+            "corpus": {"digest": corpus_digest},
+            "experiment": {
+                "id": f"exp-{profile_id}",
+                "workflow": "dummy-ops",
+                "interface": "local-files",
+                "judge": {
+                    "kind": "llm",
+                    "profile": {"id": "j1", "agent": "claude-code", "model": "anthropic/claude-sonnet-4-6"},
+                },
+                "profiles": [
+                    {
+                        "id": profile_id,
+                        "agent": "claude-code",
+                        "model": "anthropic/claude-sonnet-4-6",
+                        "tags": {"skill": tag_val},
+                    }
+                ],
+                "timeout_seconds": 120,
+            },
+            "dataset": ds,
+            "trials": [{"trial_id": f"tr-{profile_id}", "case_id": "c1", "profile_id": profile_id, "repetition": 1}],
+        }
+        result = {
+            "trial_id": f"tr-{profile_id}",
+            "case_id": "c1",
+            "profile_id": profile_id,
+            "status": "completed",
+            "output": {"ok": passed},
+            "elapsed_ms": 1000,
+            "usage": usage,
+            "cost": {"state": "unavailable", "estimated_usd": None},
+        }
+        det_grade = {
+            "trial_id": f"tr-{profile_id}",
+            "kind": "deterministic",
+            "status": "graded",
+            "passed": passed,
+            "checks": {"ok": passed},
+            "artifact_digest": artifact_digest(result),
+        }
+        llm_grade = {
+            "trial_id": f"tr-{profile_id}",
+            "kind": "llm",
+            "status": "graded",
+            "passed": passed,
+            "artifact_digest": artifact_digest(result),
+            "judge_execution": {
+                "status": "completed",
+                "usage": usage,
+                "cost": {"state": "unavailable", "estimated_usd": None},
+            },
+        }
+        grades_list = [det_grade, llm_grade]
+        (out_dir / "plan.json").write_text(json.dumps(plan), encoding="utf-8")
+        (out_dir / "source.json").write_text(
+            json.dumps({"snapshot": None, "files_digest": corpus_digest}), encoding="utf-8"
+        )
+        (out_dir / "results.json").write_text(json.dumps([result]), encoding="utf-8")
+        (out_dir / "grades.json").write_text(json.dumps(grades_list), encoding="utf-8")
+        write_summary(summarize(plan, [result], grades_list, suite), out_dir)
+        return result["trial_id"]
+
+    tr_base = _seed_run(run_base, "base", "v1", False)
+    _seed_run(run_cand, "cand", "v2", True)
+
+    sreg = SuiteRegistry()
+    sreg.register(_DummySuite)
+    iregs = InterfaceRegistry()
+
+    regraded = tmp_path / "run-base-repriced"
+    assert (
+        cli.main(
+            ["grade", "--run", str(run_base), "--rate-card", str(rate_card_file), "--out", str(regraded)],
+            suites=sreg,
+            interfaces=iregs,
+        )
+        == 0
+    )
+    regraded_summary = json.loads((regraded / "summary.json").read_text(encoding="utf-8"))
+    assert float(regraded_summary["accounting"]["candidate"]["estimated_usd"]["known_subtotal"]) == pytest.approx(3.42)
+    assert float(regraded_summary["accounting"]["judge"]["estimated_usd"]["known_subtotal"]) == pytest.approx(3.42)
+
+    # Human review validation & cli review.
+    base_result = json.loads((run_base / "results.json").read_text(encoding="utf-8"))[0]
+    good_art_digest = json.loads((run_base / "grades.json").read_text(encoding="utf-8"))[0]["artifact_digest"]
+    with pytest.raises(ValueError, match="stale human review"):
+        validate_human_reviews(
+            [{"trial_id": tr_base, "reviewer": "qa", "passed": True, "artifact_digest": "wrong"}],
+            [base_result],
+        )
+    reviews_file = tmp_path / "reviews.json"
+    reviews_file.write_text(
+        json.dumps(
+            [
+                {
+                    "trial_id": tr_base,
+                    "kind": "human",
+                    "status": "graded",
+                    "reviewer": "qa",
+                    "passed": False,
+                    "rationale": "confirmed fail",
+                    "artifact_digest": good_art_digest,
+                }
+            ]
+        ),
+        encoding="utf-8",
+    )
+    reviewed_dir = tmp_path / "run-base-reviewed"
+    assert (
+        cli.main(
+            ["review", "--run", str(run_base), "--reviews", str(reviews_file), "--out", str(reviewed_dir)],
+            suites=sreg,
+            interfaces=iregs,
+        )
+        == 0
+    )
+    reviewed_summary = json.loads((reviewed_dir / "summary.json").read_text(encoding="utf-8"))
+    assert reviewed_summary["judge_calibration"]["paired_count"] == 1
+    assert reviewed_summary["judge_calibration"]["tnr"] == pytest.approx(1.0)
+
+    # Cross-run compare preserves profile tags and rejects conflicting flags / mismatched dataset_digest.
+    capsys.readouterr()
+    assert (
+        cli.main(
+            ["compare", "--baseline-run", str(run_base), "--candidate-run", str(run_cand)],
+            suites=sreg,
+            interfaces=iregs,
+        )
+        == 0
+    )
+    cross_cmp = json.loads(capsys.readouterr().out)
+    assert cross_cmp["profiles"]["candidate:cand"]["tags"] == {"skill": "v2"}
+    assert cross_cmp["profiles"]["candidate:cand"]["deltas"]["success_rate"] == pytest.approx(1.0)
+
+    # Conflicting --run + --baseline-run fails cleanly (PRUNE-027).
+    assert (
+        cli.main(
+            ["compare", "--run", str(run_base), "--baseline-run", str(run_base), "--candidate-run", str(run_cand)],
+            suites=sreg,
+            interfaces=iregs,
+        )
+        == 1
+    )
+
+    run_mismatch = tmp_path / "run-mismatch"
+    _seed_run(run_mismatch, "cand2", "v3", True, ds_digest="e" * 64)
+    assert (
+        cli.main(
+            ["compare", "--baseline-run", str(run_base), "--candidate-run", str(run_mismatch)],
+            suites=sreg,
+            interfaces=iregs,
+        )
+        == 1
+    )

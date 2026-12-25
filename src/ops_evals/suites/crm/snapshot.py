@@ -21,18 +21,6 @@ def normalize_crm_snapshot(raw: dict[str, Any]) -> dict[str, Any]:
     errors = list(_SNAPSHOT_VALIDATOR.iter_errors(canonical))
     if errors:
         raise ValueError(f"Invalid CRM snapshot: {errors[0].message}")
-
-    known_records: set[tuple[str, str]] = {
-        (slug, rec["record_id"]) for slug, items in canonical["records"].items() for rec in items
-    }
-    for p_slug, p_def in canonical["pipelines"].items():
-        parent_obj = p_def["parent_object"]
-        for entry in p_def.get("entries") or []:
-            if (parent_obj, entry["parent_record_id"]) not in known_records:
-                raise ValueError(
-                    f"pipeline {p_slug!r} entry {entry.get('entry_id')!r} references missing "
-                    f"record {parent_obj}/{entry.get('parent_record_id')}"
-                )
     return canonical
 
 
@@ -80,16 +68,34 @@ def export_crm_snapshot(source: Path, out: Path) -> dict[str, Any]:
     return {"snapshot": str(out), "digest": snap_digest, "counts": manifest["counts"]}
 
 
+def _verify_manifest_sidecar(snapshot: Path, actual_digest: str) -> None:
+    snapshot = Path(snapshot)
+    if not snapshot.is_dir():
+        return
+    manifest_path = snapshot / "manifest.json"
+    if linked(manifest_path):
+        raise ValueError(f"CRM manifest.json must not be a symlink: {manifest_path}")
+    if manifest_path.is_file():
+        recorded = read_json(manifest_path)
+        if not isinstance(recorded, dict) or not isinstance(recorded.get("digest"), str):
+            raise ValueError(f"Invalid CRM snapshot manifest.json: {manifest_path}")
+        if recorded["digest"] != actual_digest:
+            raise ValueError("Frozen CRM snapshot manifest.json mismatch")
+
+
 def prepare_crm_manifest(snapshot: Path) -> dict[str, Any]:
     snap_file = resolve_snapshot_file(snapshot)
     canonical = normalize_crm_snapshot(read_json(snap_file))
-    return {"digest": digest(canonical), "records": sum(len(v) for v in canonical["records"].values())}
+    actual = digest(canonical)
+    _verify_manifest_sidecar(snapshot, actual)
+    return {"digest": actual, "records": sum(len(v) for v in canonical["records"].values())}
 
 
 def verify_crm_snapshot(snapshot: Path, manifest: dict[str, Any], expected: str | None = None) -> str:
     snap_file = resolve_snapshot_file(snapshot)
     canonical = normalize_crm_snapshot(read_json(snap_file))
     actual = digest(canonical)
+    _verify_manifest_sidecar(snapshot, actual)
     if manifest.get("digest") != actual or expected not in (None, actual):
         raise ValueError("Frozen CRM snapshot bytes changed after export")
     return actual

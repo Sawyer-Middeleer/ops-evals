@@ -5,11 +5,12 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import json
+import os
 import sqlite3
 from pathlib import Path
 from typing import Any
 
-_SECRET_MARKERS = ("API_KEY", "SECRET", "TOKEN", "PASSWORD", "CREDENTIAL", "PRIVATE_KEY")
+_SECRET_MARKERS = ("API_KEY", "SECRET", "TOKEN", "PASSWORD", "CREDENTIAL", "PRIVATE_KEY", "AUTH_HEADER")
 
 OBJECT_ALIASES: dict[str, str] = {
     "accounts": "companies",
@@ -208,18 +209,24 @@ def normalize_crm_export(raw: dict[str, Any]) -> dict[str, Any]:
     }
 
     norm_notes: list[dict[str, Any]] = []
+    seen_note_ids: set[str] = set()
     for note in raw.get("notes") or []:
         if not isinstance(note, dict):
             raise ValueError("CRM snapshot notes must be objects")
+        raw_note_id = note.get("note_id")
+        if not isinstance(raw_note_id, str) or not raw_note_id.strip():
+            raise ValueError("CRM snapshot note requires a nonempty string note_id")
+        note_id = raw_note_id.strip()
+        if note_id in seen_note_ids:
+            raise ValueError(f"duplicate note_id {note_id!r}")
+        seen_note_ids.add(note_id)
         parent_object = OBJECT_ALIASES.get(str(note.get("parent_object") or ""), str(note.get("parent_object") or ""))
         parent_record_id = str(note.get("parent_record_id") or "")
         if (parent_object, parent_record_id) not in known_records:
-            raise ValueError(
-                f"note {note.get('note_id')!r} references missing record {parent_object}/{parent_record_id}"
-            )
+            raise ValueError(f"note {note_id!r} references missing record {parent_object}/{parent_record_id}")
         norm_notes.append(
             {
-                "note_id": str(note["note_id"]),
+                "note_id": note_id,
                 "parent_object": parent_object,
                 "parent_record_id": parent_record_id,
                 "title": str(note.get("title") or ""),
@@ -237,6 +244,7 @@ def normalize_crm_export(raw: dict[str, Any]) -> dict[str, Any]:
         raise ValueError("CRM snapshot pipelines must be a JSON object")
 
     norm_pipelines: dict[str, dict[str, Any]] = {}
+    seen_entry_ids: set[str] = set()
     for p_slug, p_def in raw_pipelines.items():
         if not isinstance(p_def, dict):
             raise ValueError(f"pipelines.{p_slug} must be an object")
@@ -247,10 +255,25 @@ def normalize_crm_export(raw: dict[str, Any]) -> dict[str, Any]:
         for entry in p_def.get("entries") or []:
             if not isinstance(entry, dict):
                 raise ValueError(f"pipeline {p_slug!r} entries must be objects")
+            raw_entry_id = entry.get("entry_id")
+            if not isinstance(raw_entry_id, str) or not raw_entry_id.strip():
+                raise ValueError(f"pipeline {p_slug!r} entry requires a nonempty string entry_id")
+            entry_id = raw_entry_id.strip()
+            if entry_id in seen_entry_ids:
+                raise ValueError(f"duplicate pipeline entry_id {entry_id!r}")
+            seen_entry_ids.add(entry_id)
+            raw_parent_id = entry.get("parent_record_id")
+            if not isinstance(raw_parent_id, str) or not raw_parent_id.strip():
+                raise ValueError(f"pipeline {p_slug!r} entry {entry_id!r} requires a nonempty parent_record_id")
+            parent_record_id = raw_parent_id.strip()
+            if (parent_obj, parent_record_id) not in known_records:
+                raise ValueError(
+                    f"pipeline {p_slug!r} entry {entry_id!r} references missing record {parent_obj}/{parent_record_id}"
+                )
             entries.append(
                 {
-                    "entry_id": str(entry["entry_id"]),
-                    "parent_record_id": str(entry["parent_record_id"]),
+                    "entry_id": entry_id,
+                    "parent_record_id": parent_record_id,
                     "values": dict(entry.get("values") or {}),
                 }
             )
@@ -273,7 +296,6 @@ def normalize_crm_export(raw: dict[str, Any]) -> dict[str, Any]:
 def _connect(db_path: Path) -> sqlite3.Connection:
     db_path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(db_path))
-    conn.execute("PRAGMA journal_mode=DELETE;")
     conn.execute("PRAGMA synchronous=FULL;")
     return conn
 
@@ -335,10 +357,14 @@ def init_db(snapshot_path: Path, db_path: Path) -> None:
     """Seed a fresh SQLite replica from a canonical CRM snapshot.json (or normalized export)."""
     raw = json.loads(Path(snapshot_path).read_text(encoding="utf-8"))
     snapshot = normalize_crm_export(raw)
-    if db_path.exists():
-        db_path.unlink()
-    conn = _connect(db_path)
+    db_path = Path(db_path)
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = db_path.parent / f".{db_path.name}.tmp.{os.getpid()}"
+    if tmp_path.exists():
+        tmp_path.unlink()
+    conn = _connect(tmp_path)
     try:
+        conn.execute("PRAGMA journal_mode=DELETE;")
         _ensure_tables(conn)
         conn.execute(
             "INSERT INTO meta(key, value_json) VALUES (?, ?)",
@@ -389,8 +415,13 @@ def init_db(snapshot_path: Path, db_path: Path) -> None:
                     ),
                 )
         conn.commit()
-    finally:
+    except Exception:
         conn.close()
+        if tmp_path.exists():
+            tmp_path.unlink()
+        raise
+    conn.close()
+    os.replace(tmp_path, db_path)
 
 
 def export_state(db_path: Path) -> dict[str, Any]:
@@ -463,21 +494,57 @@ class CrmStore:
         row = conn.execute("SELECT value_json FROM meta WHERE key = 'objects'").fetchone()
         return json.loads(row[0]) if row else {}
 
-    def _validate_values(self, obj_def: dict[str, Any], values: Any) -> dict[str, Any]:
+    @staticmethod
+    def _is_empty_required(val: Any) -> bool:
+        if val is None:
+            return True
+        if isinstance(val, str):
+            return not val.strip()
+        if isinstance(val, list):
+            return len(val) == 0
+        return False
+
+    def _check_required_values(self, obj_def: dict[str, Any], values: dict[str, Any]) -> None:
+        attrs = obj_def.get("attributes") or {}
+        for attr_name, spec in attrs.items():
+            if isinstance(spec, dict) and spec.get("required"):
+                if attr_name not in values or self._is_empty_required(values[attr_name]):
+                    raise ValueError(f"missing required attribute {attr_name!r} for object {obj_def.get('slug')!r}")
+
+    def _validate_values(
+        self,
+        conn: sqlite3.Connection,
+        obj_def: dict[str, Any],
+        values: Any,
+        *,
+        require_all: bool = False,
+    ) -> dict[str, Any]:
         if not isinstance(values, dict):
             raise ValueError("values must be a JSON object")
+        normalized = _normalize_values(values)
         attrs = obj_def.get("attributes") or {}
-        for key, val in values.items():
+        for key, val in normalized.items():
             if attrs and key not in attrs:
                 raise ValueError(f"unknown attribute {key!r} for object {obj_def.get('slug')!r}")
             spec = attrs.get(key) or {}
+            if spec.get("required") and self._is_empty_required(val):
+                raise ValueError(f"required attribute {key!r} cannot be empty for object {obj_def.get('slug')!r}")
             options = spec.get("options")
             if options and val is not None:
                 vals = val if isinstance(val, list) else [val]
                 for item in vals:
                     if item not in options:
                         raise ValueError(f"invalid option {item!r} for attribute {key!r}; allowed: {options}")
-        return dict(values)
+            if spec.get("type") == "record_reference" and val is not None:
+                if not isinstance(val, str) or not val.strip():
+                    raise ValueError(f"record_reference attribute {key!r} must be a nonempty record_id string")
+                target_slug = spec.get("target")
+                if isinstance(target_slug, str) and target_slug:
+                    if not self._record_exists(conn, target_slug, val):
+                        raise ValueError(f"record_reference attribute {key!r} references missing {target_slug}/{val}")
+        if require_all:
+            self._check_required_values(obj_def, normalized)
+        return normalized
 
     def _record_exists(self, conn: sqlite3.Connection, object_slug: str, record_id: str) -> bool:
         row = conn.execute(
@@ -553,12 +620,23 @@ class CrmStore:
             conn.close()
 
     def _matches_filter(self, values: dict[str, Any], filters: dict[str, Any]) -> bool:
-        for attr, cond in filters.items():
+        for raw_attr, cond in filters.items():
+            attr = ATTRIBUTE_ALIASES.get(str(raw_attr), str(raw_attr))
             actual = values.get(attr)
             if isinstance(cond, dict):
                 if "$eq" in cond:
-                    if set(_norm_tokens(cond["$eq"])) - set(_norm_tokens(actual)):
-                        return False
+                    expected = cond["$eq"]
+                    if expected is None:
+                        if actual is not None:
+                            return False
+                    else:
+                        exp_tokens = _norm_tokens(expected)
+                        act_tokens = _norm_tokens(actual)
+                        if not exp_tokens:
+                            if actual != expected:
+                                return False
+                        elif set(exp_tokens) != set(act_tokens):
+                            return False
                 elif "$contains" in cond:
                     needle = str(cond["$contains"]).casefold()
                     if not any(needle in tok for tok in _norm_tokens(actual)):
@@ -566,10 +644,16 @@ class CrmStore:
                 else:
                     if actual != cond:
                         return False
+            elif cond is None:
+                if actual is not None:
+                    return False
             else:
                 needle_tokens = _norm_tokens(cond)
-                actual_tokens = _norm_tokens(actual)
-                if not any(nt in at for nt in needle_tokens for at in actual_tokens):
+                actual_tokens = set(_norm_tokens(actual))
+                if not needle_tokens:
+                    if actual != cond:
+                        return False
+                elif not all(nt in actual_tokens for nt in needle_tokens):
                     return False
         return True
 
@@ -603,7 +687,7 @@ class CrmStore:
             objs = self._objects(conn)
             if object_slug not in objs:
                 raise ValueError(f"unknown object {object_slug!r}")
-            clean_values = self._validate_values(objs[object_slug], values)
+            clean_values = self._validate_values(conn, objs[object_slug], values, require_all=True)
             rec_id = self._next_id(conn, f"rec_{object_slug}")
             conn.execute(
                 "INSERT INTO records(object_slug, record_id, values_json) VALUES (?, ?, ?)",
@@ -620,7 +704,8 @@ class CrmStore:
             objs = self._objects(conn)
             if object_slug not in objs:
                 raise ValueError(f"unknown object {object_slug!r}")
-            clean_values = self._validate_values(objs[object_slug], values)
+            clean_values = self._validate_values(conn, objs[object_slug], values, require_all=False)
+            matching_attribute = ATTRIBUTE_ALIASES.get(str(matching_attribute), str(matching_attribute))
             attrs = objs[object_slug].get("attributes") or {}
             if attrs and matching_attribute not in attrs:
                 raise ValueError(f"unknown matching_attribute {matching_attribute!r} for object {object_slug!r}")
@@ -643,6 +728,7 @@ class CrmStore:
                     )
                     conn.commit()
                     return {"object": object_slug, "record_id": rec_id, "values": merged, "action": "updated"}
+            self._check_required_values(objs[object_slug], clean_values)
             rec_id = self._next_id(conn, f"rec_{object_slug}")
             conn.execute(
                 "INSERT INTO records(object_slug, record_id, values_json) VALUES (?, ?, ?)",
@@ -659,7 +745,7 @@ class CrmStore:
             objs = self._objects(conn)
             if object_slug not in objs:
                 raise ValueError(f"unknown object {object_slug!r}")
-            clean_values = self._validate_values(objs[object_slug], values)
+            clean_values = self._validate_values(conn, objs[object_slug], values, require_all=False)
             row = conn.execute(
                 "SELECT values_json FROM records WHERE object_slug = ? AND record_id = ?",
                 (object_slug, record_id),

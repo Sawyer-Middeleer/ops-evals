@@ -2,21 +2,26 @@
 
 from __future__ import annotations
 
-import hashlib
-import json
 from typing import Any
 
 from .primitives import digest
 
 VALID_CHECKLIST_TIERS = frozenset({"critical", "standard"})
+VALID_JUDGE_MODES = frozenset({"rubric", "checklist", "both"})
+
+
+def evaluate_checklist_pass(items: list[dict[str, Any]]) -> tuple[bool, bool]:
+    """Return (all_items_passed, all_critical_passed) across checklist items."""
+    all_items_passed = all(item.get("passed") is True for item in items)
+    critical = [item for item in items if item.get("tier") == "critical"]
+    all_critical_passed = all(item.get("passed") is True for item in (critical or items))
+    return all_items_passed, all_critical_passed
 
 
 def artifact_digest(result: dict) -> str:
     """Compute immutable trial identity; pricing is a derived view excluded from the hash."""
     execution = {key: value for key, value in result.items() if key != "cost"}
-    return hashlib.sha256(
-        json.dumps(execution, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode()
-    ).hexdigest()
+    return digest(execution)
 
 
 def deterministic_grade(result: dict, checks: dict[str, bool], **details) -> dict:
@@ -66,9 +71,7 @@ def checklist_grade(
                 "evidence": str(item.get("evidence") or ""),
             }
         )
-    all_items_passed = all(item["passed"] for item in normalized)
-    critical = [item for item in normalized if item["tier"] == "critical"]
-    all_critical_passed = all(item["passed"] for item in (critical or normalized))
+    all_items_passed, all_critical_passed = evaluate_checklist_pass(normalized)
     passed_verdict = all_items_passed if require_all_criteria else all_critical_passed
     pass_rate = sum(item["passed"] for item in normalized) / len(normalized)
     record: dict[str, Any] = {
@@ -104,7 +107,7 @@ def judge_request(
     threshold: int | None = None,
     tool_using: bool = False,
 ) -> dict:
-    if mode not in ("rubric", "checklist", "both"):
+    if mode not in VALID_JUDGE_MODES:
         raise ValueError(f"unsupported judge mode: {mode!r}")
     properties: dict[str, Any] = {
         "rationale": {"type": "string"},
@@ -205,9 +208,22 @@ def judge_grade(request: dict, execution: dict, *, require_all_criteria: bool = 
         expected_items = {item["id"]: item for item in request.get("checklist_items", [])}
         raw_list = output.get("checklist") if completed else None
         if isinstance(raw_list, list):
-            by_id = {entry.get("id"): entry for entry in raw_list if isinstance(entry, dict)}
-            checklist_valid = set(by_id) == set(expected_items) and all(
-                type(by_id[iid].get("passed")) is bool for iid in expected_items
+            by_id: dict[str, dict[str, Any]] = {}
+            duplicate_or_malformed = False
+            for entry in raw_list:
+                if not isinstance(entry, dict):
+                    duplicate_or_malformed = True
+                    break
+                iid = entry.get("id")
+                if not isinstance(iid, str) or iid in by_id:
+                    duplicate_or_malformed = True
+                    break
+                by_id[iid] = entry
+            checklist_valid = (
+                not duplicate_or_malformed
+                and len(raw_list) == len(expected_items)
+                and set(by_id) == set(expected_items)
+                and all(type(by_id[iid].get("passed")) is bool for iid in expected_items)
             )
             if checklist_valid:
                 for iid, spec in expected_items.items():
@@ -220,9 +236,7 @@ def judge_grade(request: dict, execution: dict, *, require_all_criteria: bool = 
                             "evidence": str(by_id[iid].get("evidence") or ""),
                         }
                     )
-                all_items_passed = all(item["passed"] for item in checklist_out)
-                critical = [item for item in checklist_out if item["tier"] == "critical"]
-                all_critical_passed = all(item["passed"] for item in (critical or checklist_out))
+                all_items_passed, all_critical_passed = evaluate_checklist_pass(checklist_out)
                 checklist_passed = all_items_passed if require_all_criteria else all_critical_passed
             else:
                 checklist_passed = False

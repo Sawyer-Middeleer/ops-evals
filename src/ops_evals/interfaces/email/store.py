@@ -5,11 +5,12 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import json
+import os
 import sqlite3
 from pathlib import Path
 from typing import Any
 
-_SECRET_MARKERS = ("API_KEY", "SECRET", "TOKEN", "PASSWORD", "CREDENTIAL", "PRIVATE_KEY")
+_SECRET_MARKERS = ("API_KEY", "SECRET", "TOKEN", "PASSWORD", "CREDENTIAL", "PRIVATE_KEY", "AUTH_HEADER")
 DEFAULT_FOLDERS = ("inbox", "sent", "drafts", "archive")
 
 
@@ -109,6 +110,10 @@ def normalize_email_snapshot(raw: dict[str, Any]) -> dict[str, Any]:
         tid = str(item.get("thread_id") or "").strip()
         if not tid:
             raise ValueError(f"message {mid!r} missing thread_id")
+        from_addr = str(item.get("from") or "").strip()
+        if not from_addr:
+            raise ValueError(f"message {mid!r} missing 'from'")
+        to_addrs = _norm_addr_list(item.get("to"), field="to")
         if raw_threads is not None and tid not in thread_ids:
             raise ValueError(f"message {mid!r} references missing thread_id {tid!r}")
         if tid not in thread_ids:
@@ -117,22 +122,19 @@ def normalize_email_snapshot(raw: dict[str, Any]) -> dict[str, Any]:
                 {
                     "thread_id": tid,
                     "subject": str(item.get("subject") or ""),
-                    "participants": _norm_addr_list([item.get("from"), *(item.get("to") or [])], field="participants"),
+                    "participants": list(dict.fromkeys([from_addr, *to_addrs])),
                     "labels": _norm_labels(item.get("labels") or [item.get("folder") or "inbox"]),
                     "folder": str(item.get("folder") or "inbox"),
                     "updated_at": str(item.get("sent_at") or "2026-01-01T00:00:00Z"),
                 }
             )
-        from_addr = str(item.get("from") or "").strip()
-        if not from_addr:
-            raise ValueError(f"message {mid!r} missing 'from'")
         messages.append(
             {
                 "message_id": mid,
                 "thread_id": tid,
                 "folder": str(item.get("folder") or "inbox"),
                 "from": from_addr,
-                "to": _norm_addr_list(item.get("to"), field="to"),
+                "to": to_addrs,
                 "cc": _norm_addr_list(item.get("cc"), field="cc"),
                 "subject": str(item.get("subject") or ""),
                 "body": str(item.get("body") or ""),
@@ -180,7 +182,6 @@ def normalize_email_snapshot(raw: dict[str, Any]) -> dict[str, Any]:
 def _connect(db_path: Path) -> sqlite3.Connection:
     db_path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(db_path))
-    conn.execute("PRAGMA journal_mode=DELETE;")
     conn.execute("PRAGMA synchronous=FULL;")
     return conn
 
@@ -230,10 +231,14 @@ def init_db(snapshot_path: Path, db_path: Path) -> None:
     """Seed a fresh SQLite replica from a canonical email snapshot.json."""
     raw = json.loads(Path(snapshot_path).read_text(encoding="utf-8"))
     snapshot = normalize_email_snapshot(raw)
-    if db_path.exists():
-        db_path.unlink()
-    conn = _connect(db_path)
+    db_path = Path(db_path)
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = db_path.parent / f".{db_path.name}.tmp.{os.getpid()}"
+    if tmp_path.exists():
+        tmp_path.unlink()
+    conn = _connect(tmp_path)
     try:
+        conn.execute("PRAGMA journal_mode=DELETE;")
         _ensure_tables(conn)
         conn.execute(
             "INSERT INTO meta(key, value_json) VALUES (?, ?)",
@@ -290,8 +295,13 @@ def init_db(snapshot_path: Path, db_path: Path) -> None:
                 ),
             )
         conn.commit()
-    finally:
+    except Exception:
         conn.close()
+        if tmp_path.exists():
+            tmp_path.unlink()
+        raise
+    conn.close()
+    os.replace(tmp_path, db_path)
 
 
 def export_state(db_path: Path) -> dict[str, Any]:
@@ -682,9 +692,10 @@ class EmailStore:
                 if thr_row is None:
                     raise ValueError(f"thread {target_thread_id!r} not found")
                 participants = list(dict.fromkeys([*json.loads(thr_row[0]), from_addr, *to_list, *cc_list]))
+                thr_labels = list(dict.fromkeys([*json.loads(thr_row[1]), "sent"]))
                 conn.execute(
-                    "UPDATE threads SET participants_json = ?, updated_at = ? WHERE thread_id = ?",
-                    (json.dumps(participants), now, target_thread_id),
+                    "UPDATE threads SET participants_json = ?, labels_json = ?, updated_at = ? WHERE thread_id = ?",
+                    (json.dumps(participants), json.dumps(thr_labels), now, target_thread_id),
                 )
             else:
                 target_thread_id = self._next_id(conn, "thr")
@@ -743,9 +754,16 @@ class EmailStore:
     ) -> dict[str, Any]:
         if not message_id and not thread_id:
             raise ValueError("apply_labels requires message_id or thread_id")
+        if message_id and thread_id:
+            raise ValueError("apply_labels accepts either message_id or thread_id, not both")
         adds = _norm_labels(add_labels)
         removes = set(_norm_labels(remove_labels))
-        if not adds and not removes and folder is None:
+        cleaned_folder: str | None = None
+        if folder is not None:
+            cleaned_folder = str(folder).strip()
+            if not cleaned_folder:
+                raise ValueError("folder must be a nonempty string")
+        if not adds and not removes and cleaned_folder is None:
             raise ValueError("apply_labels requires add_labels, remove_labels, or folder")
 
         def _mutate(existing: list[str]) -> list[str]:
@@ -759,15 +777,25 @@ class EmailStore:
         try:
             if message_id is not None:
                 row = conn.execute(
-                    "SELECT labels_json, folder FROM messages WHERE message_id = ?", (message_id,)
+                    "SELECT thread_id, labels_json, folder FROM messages WHERE message_id = ?", (message_id,)
                 ).fetchone()
                 if row is None:
                     raise ValueError(f"message {message_id!r} not found")
-                updated_labels = _mutate(json.loads(row[0]))
-                new_folder = str(folder).strip() if folder is not None else row[1]
+                msg_thread_id = row[0]
+                updated_labels = _mutate(json.loads(row[1]))
+                new_folder = cleaned_folder if cleaned_folder is not None else row[2]
                 conn.execute(
                     "UPDATE messages SET labels_json = ?, folder = ? WHERE message_id = ?",
                     (json.dumps(updated_labels), new_folder, message_id),
+                )
+                sibling_rows = conn.execute(
+                    "SELECT labels_json FROM messages WHERE thread_id = ? ORDER BY sent_at ASC, message_id ASC",
+                    (msg_thread_id,),
+                ).fetchall()
+                synced_thr_labels = list(dict.fromkeys(lbl for (lj,) in sibling_rows for lbl in json.loads(lj)))
+                conn.execute(
+                    "UPDATE threads SET labels_json = ? WHERE thread_id = ?",
+                    (json.dumps(synced_thr_labels), msg_thread_id),
                 )
                 conn.commit()
                 return {
@@ -784,7 +812,7 @@ class EmailStore:
             if thr_row is None:
                 raise ValueError(f"thread {thread_id!r} not found")
             updated_thr_labels = _mutate(json.loads(thr_row[0]))
-            new_folder = str(folder).strip() if folder is not None else thr_row[1]
+            new_folder = cleaned_folder if cleaned_folder is not None else thr_row[1]
             conn.execute(
                 "UPDATE threads SET labels_json = ?, folder = ? WHERE thread_id = ?",
                 (json.dumps(updated_thr_labels), new_folder, thread_id),
@@ -794,7 +822,7 @@ class EmailStore:
             ).fetchall()
             for mid, mlbl_json, mfolder in msg_rows:
                 m_labels = _mutate(json.loads(mlbl_json))
-                m_new_folder = str(folder).strip() if folder is not None else mfolder
+                m_new_folder = cleaned_folder if cleaned_folder is not None else mfolder
                 conn.execute(
                     "UPDATE messages SET labels_json = ?, folder = ? WHERE message_id = ?",
                     (json.dumps(m_labels), m_new_folder, mid),

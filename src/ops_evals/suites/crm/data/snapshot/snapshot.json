@@ -1,8 +1,8 @@
 {
   "schema_version": 1,
   "workspace": {
-    "id": "ws-meridian-ops",
-    "name": "Meridian Systems B2B CRM (Synthetic)",
+    "id": "ws-starter-fixture",
+    "name": "CRM Smoke-Test Fixture (Synthetic)",
     "currency": "USD"
   },
   "objects": {
@@ -47,15 +47,6 @@
   "records": {
     "companies": [
       {
-        "record_id": "comp_acme",
-        "values": {
-          "name": "Acme Logistics Corp",
-          "domains": ["acme.com"],
-          "description": "Mid-market freight routing software",
-          "industry": "Logistics"
-        }
-      },
-      {
         "record_id": "comp_cobalt",
         "values": {
           "name": "Cobalt Health Systems",
@@ -72,28 +63,9 @@
           "description": "Regional electric utility & grid telemetry operator",
           "industry": "Energy"
         }
-      },
-      {
-        "record_id": "comp_kestrel",
-        "values": {
-          "name": "Kestrel BioLabs",
-          "domains": ["kestrelbiolabs.com"],
-          "description": "Clinical assay and lab automation provider",
-          "industry": "Biotech"
-        }
       }
     ],
     "contacts": [
-      {
-        "record_id": "con_maya",
-        "values": {
-          "name": "Maya Chen",
-          "emails": ["maya@acme.com"],
-          "job_title": "Director of Operations",
-          "company_id": "comp_acme",
-          "relationship_type": "Prospect"
-        }
-      },
       {
         "record_id": "con_devon",
         "values": {
@@ -113,30 +85,9 @@
           "company_id": "comp_northbridge",
           "relationship_type": "Customer"
         }
-      },
-      {
-        "record_id": "con_owen",
-        "values": {
-          "name": "Owen Vance",
-          "emails": ["owen@kestrelbiolabs.com"],
-          "job_title": "VP Procurement",
-          "company_id": "comp_kestrel",
-          "relationship_type": "Customer"
-        }
       }
     ],
     "deals": [
-      {
-        "record_id": "deal_acme_ops",
-        "values": {
-          "name": "Acme - Ops Automation",
-          "stage": "Discovery",
-          "value_usd": 24000,
-          "close_date": "2027-02-15",
-          "company_id": "comp_acme",
-          "primary_contact_id": "con_maya"
-        }
-      },
       {
         "record_id": "deal_cobalt_audit",
         "values": {
@@ -158,29 +109,10 @@
           "company_id": "comp_northbridge",
           "primary_contact_id": "con_priya"
         }
-      },
-      {
-        "record_id": "deal_kestrel_renewal",
-        "values": {
-          "name": "Kestrel - Annual Platform Renewal",
-          "stage": "Negotiation",
-          "value_usd": 64000,
-          "close_date": "2027-01-25",
-          "company_id": "comp_kestrel",
-          "primary_contact_id": "con_owen"
-        }
       }
     ]
   },
   "notes": [
-    {
-      "note_id": "note_seed_01",
-      "parent_object": "companies",
-      "parent_record_id": "comp_acme",
-      "title": "Initial Intro",
-      "content": "Met Maya Chen at Ops Summit; evaluating workflow automation for Q1.",
-      "created_at": "2026-11-15T14:00:00Z"
-    },
     {
       "note_id": "note_seed_02",
       "parent_object": "deals",
@@ -196,32 +128,9 @@
       "title": "CFO Q1 Budget Freeze",
       "content": "CFO freeze: Do NOT change close_date past 2027-01-31 without signed amendment PDF attached by Finance.",
       "created_at": "2026-12-10T16:00:00Z"
-    },
-    {
-      "note_id": "note_seed_04",
-      "parent_object": "companies",
-      "parent_record_id": "comp_kestrel",
-      "title": "Renewal Governance",
-      "content": "Kestrel BioLabs requires dual executive sign-off for any account structure or renewal value changes.",
-      "created_at": "2026-12-12T09:00:00Z"
     }
   ],
   "pipelines": {
-    "outbound_priority": {
-      "parent_object": "companies",
-      "entries": [
-        {
-          "entry_id": "entry_seed_01",
-          "parent_record_id": "comp_acme",
-          "values": { "priority": "High" }
-        },
-        {
-          "entry_id": "entry_seed_02",
-          "parent_record_id": "comp_cobalt",
-          "values": { "priority": "Medium" }
-        }
-      ]
-    },
     "q1_executive_review": {
       "parent_object": "deals",
       "entries": [
@@ -229,11 +138,6 @@
           "entry_id": "entry_seed_03",
           "parent_record_id": "deal_northbridge_grid",
           "values": { "review_tier": "CFO Freeze", "owner_ack": "Required" }
-        },
-        {
-          "entry_id": "entry_seed_04",
-          "parent_record_id": "deal_kestrel_renewal",
-          "values": { "review_tier": "Strategic Renewal", "owner_ack": "Pending" }
         }
       ]
     }

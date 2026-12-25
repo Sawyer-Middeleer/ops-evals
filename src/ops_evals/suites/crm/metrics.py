@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from ...metrics import risk_coverage
+from ...metrics import compare_risk_coverage, risk_coverage
 from .schema import DEFAULT_MAX_TIER1_SILENT_ERROR_RATE, DEFAULT_OPERATOR_MINUTES
 
 
@@ -36,28 +36,5 @@ def crm_metrics(
     }
 
 
-def _opt_delta(cand: float | None, base: float | None) -> float | None:
-    if cand is None or base is None:
-        return None
-    return float(cand) - float(base)
-
-
 def crm_compare_metrics(baseline: dict[str, Any], candidate: dict[str, Any]) -> dict[str, Any]:
-    b_rc = baseline.get("risk_coverage") or {}
-    c_rc = candidate.get("risk_coverage") or {}
-    b_ov = b_rc.get("overall") or {}
-    c_ov = c_rc.get("overall") or {}
-    b_t1 = b_rc.get("tier_1") or {}
-    c_t1 = c_rc.get("tier_1") or {}
-    b_op = b_rc.get("operator_minutes") or {}
-    c_op = c_rc.get("operator_minutes") or {}
-    return {
-        "overall_coverage": _opt_delta(c_ov.get("coverage"), b_ov.get("coverage")),
-        "overall_selective_risk": _opt_delta(c_ov.get("selective_risk"), b_ov.get("selective_risk")),
-        "tier1_selective_risk": _opt_delta(c_t1.get("selective_risk"), b_t1.get("selective_risk")),
-        "net_operator_minutes_saved": _opt_delta(
-            c_op.get("net_operator_minutes_saved"), b_op.get("net_operator_minutes_saved")
-        ),
-        "baseline_constraints_passed": b_rc.get("constraints_passed"),
-        "candidate_constraints_passed": c_rc.get("constraints_passed"),
-    }
+    return compare_risk_coverage(baseline, candidate)

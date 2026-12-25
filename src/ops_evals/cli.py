@@ -33,10 +33,29 @@ from .validation import validate_suite
 
 
 def _resolve_interface(suite, experiment: dict, interfaces: InterfaceRegistry):
-    iface_id = experiment.get("interface") or suite.default_interface
+    explicit = experiment.get("interface")
+    iface_id = explicit if explicit is not None else suite.default_interface
+    if not isinstance(iface_id, str) or iface_id not in suite.interfaces:
+        raise ValueError(
+            f"workflow {suite.workflow!r} does not support interface {iface_id!r}; supported: {list(suite.interfaces)}"
+        )
     if iface_id in interfaces.names():
         return interfaces.get(iface_id)
+    if explicit is not None and interfaces.names():
+        raise ValueError(f"Unknown evaluation interface: {iface_id!r}")
     return None
+
+
+def _resolve_prompts_dir(cli_prompts_dir: Path | None, experiment: dict, *, base_dir: Path) -> Path | None:
+    if cli_prompts_dir is not None:
+        return Path(cli_prompts_dir)
+    raw = experiment.get("prompts_dir")
+    if raw is None:
+        return None
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError("experiment.prompts_dir must be a nonempty path string")
+    candidate = Path(raw)
+    return candidate if candidate.is_absolute() else (base_dir / candidate)
 
 
 def _prepare(
@@ -49,6 +68,10 @@ def _prepare(
     experiment_path = Path(args.experiment)
     experiment, dataset = read_json(experiment_path), read_dataset(Path(args.dataset))
     suite = suites.get(experiment["workflow"])
+    prompts_dir = _resolve_prompts_dir(getattr(args, "prompts_dir", None), experiment, base_dir=experiment_path.parent)
+    if prompts_dir is not None:
+        suite.set_prompts_dir(prompts_dir)
+        experiment["prompts_dir"] = str(prompts_dir.resolve())
     interface = _resolve_interface(suite, experiment, interfaces)
     experiment.update(suite.revisions(harbor_version=harbor_version, interface=interface))
     if experiment.get("judge") is None:
@@ -300,6 +323,11 @@ def _parser(campaigns: Mapping[str, Any]) -> argparse.ArgumentParser:
     validate.add_argument("--interface", help="Interface ID (defaults to suite default_interface)")
     validate.add_argument("--dataset", type=Path, help="Dataset path (defaults to suite default_dataset_path)")
     validate.add_argument("--snapshot", type=Path, help="Snapshot path (defaults to suite default_snapshot_path)")
+    validate.add_argument(
+        "--prompts-dir",
+        type=Path,
+        help="Optional directory of external prompt templates (candidate.md, judge.md) overriding suite defaults",
+    )
 
     snapshot = sub.add_parser("snapshot", help="Export immutable inputs for a workflow")
     snapshot.add_argument("--workflow", required=True)
@@ -312,6 +340,11 @@ def _parser(campaigns: Mapping[str, Any]) -> argparse.ArgumentParser:
         command.add_argument("--experiment", required=True, type=Path)
         command.add_argument("--dataset", required=True, type=Path, help="Markdown case sheet or JSON dataset")
         command.add_argument("--snapshot", type=Path)
+        command.add_argument(
+            "--prompts-dir",
+            type=Path,
+            help="Optional directory of external prompt templates (candidate.md, judge.md) overriding suite defaults",
+        )
         command.add_argument("--out", required=True, type=Path)
         if name == "run":
             _harbor_arguments(command)
@@ -356,6 +389,8 @@ def _parser(campaigns: Mapping[str, Any]) -> argparse.ArgumentParser:
 
 def _compare_command(args, suites: SuiteRegistry) -> dict[str, Any]:
     if args.run is not None:
+        if args.baseline_run is not None or args.candidate_run is not None:
+            raise ValueError("specify either --run or --baseline-run/--candidate-run, not both")
         summary = read_json(args.run / "summary.json")
         plan = (summary.get("evidence") or {}).get("plan") or {}
         exp = plan.get("experiment") or {}
@@ -410,6 +445,17 @@ def _compare_command(args, suites: SuiteRegistry) -> dict[str, Any]:
         base_key: base_summary["by_profile"][base_pid],
         cand_key: cand_summary["by_profile"][cand_pid],
     }
+    base_specs = {
+        p["id"]: p for p in (base_plan.get("experiment") or {}).get("profiles", []) if isinstance(p, dict) and "id" in p
+    }
+    cand_specs = {
+        p["id"]: p for p in (cand_plan.get("experiment") or {}).get("profiles", []) if isinstance(p, dict) and "id" in p
+    }
+    merged_specs: dict[str, dict[str, Any]] = {}
+    if base_pid in base_specs:
+        merged_specs[base_key] = base_specs[base_pid]
+    if cand_pid in cand_specs:
+        merged_specs[cand_key] = cand_specs[cand_pid]
     merged_rows = [{**r, "profile_id": base_key} for r in base_summary["trials"] if r.get("profile_id") == base_pid] + [
         {**r, "profile_id": cand_key} for r in cand_summary["trials"] if r.get("profile_id") == cand_pid
     ]
@@ -419,6 +465,7 @@ def _compare_command(args, suites: SuiteRegistry) -> dict[str, Any]:
         merged_profiles,
         merged_rows,
         baseline_profile_id=base_key,
+        profile_specs=merged_specs or None,
         suite_compare=getattr(suite, "compare_metrics", None) if suite else None,
     )
 
@@ -437,6 +484,7 @@ def _run(args, *, suites: SuiteRegistry, interfaces: InterfaceRegistry):
         args.out / "source.json",
         {
             "snapshot": str(args.snapshot.resolve()) if args.snapshot else None,
+            "prompts_dir": experiment.get("prompts_dir"),
             "files_digest": files_digest,
             "started_at": datetime.now(UTC).isoformat(),
             "run_id": run_id,
@@ -457,11 +505,12 @@ def _run(args, *, suites: SuiteRegistry, interfaces: InterfaceRegistry):
     }
 
 
-def _regrade(args, suite, origin, plan, results, prior):
+def _regrade(args, suite, origin, plan, results, prior, *, card: dict | None):
     source = read_json(origin / "source.json")
     snapshot = Path(source["snapshot"]) if source.get("snapshot") else None
+    if source.get("prompts_dir"):
+        suite.set_prompts_dir(Path(source["prompts_dir"]))
     suite.verify(snapshot, plan["corpus"], source["files_digest"])
-    card = read_json(args.rate_card) if args.rate_card else None
     _price_candidates(plan, results, card)
     if args.rejudge:
         check_harbor_version(args.harbor_bin)
@@ -480,7 +529,13 @@ def _validate_command(args, *, suites: SuiteRegistry, interfaces: InterfaceRegis
     if dataset_path is None:
         raise ValueError(f"workflow {suite.workflow!r} has no default dataset; pass --dataset")
     snapshot_path = args.snapshot if args.snapshot is not None else suite.default_snapshot_path()
-    return validate_suite(suite, dataset=dataset_path, snapshot=snapshot_path, interface=interface)
+    return validate_suite(
+        suite,
+        dataset=dataset_path,
+        snapshot=snapshot_path,
+        interface=interface,
+        prompts_dir=args.prompts_dir,
+    )
 
 
 def _command(args, *, suites: SuiteRegistry, interfaces: InterfaceRegistry, campaigns: Mapping[str, Any]):
@@ -522,8 +577,9 @@ def _command(args, *, suites: SuiteRegistry, interfaces: InterfaceRegistry, camp
         grades = validate_human_reviews(read_json(args.reviews), results)
         all_grades = prior + grades
     else:
-        prior_updated = _reprice_prior_judges(prior, plan, read_json(args.rate_card) if args.rate_card else None)
-        grades = _regrade(args, suite, origin, plan, results, prior_updated)
+        card = read_json(args.rate_card) if args.rate_card else None
+        prior_updated = _reprice_prior_judges(prior, plan, card)
+        grades = _regrade(args, suite, origin, plan, results, prior_updated, card=card)
         all_grades = prior_updated + grades
     report = _report(args.out, suite, plan, results, all_grades, origin=origin)
     return {
