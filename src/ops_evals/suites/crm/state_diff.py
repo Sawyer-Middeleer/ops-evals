@@ -80,10 +80,12 @@ def compute_crm_diff(
                     )
 
         new_rids = sorted(a_map.keys() - b_map.keys())
+        new_rid_set = set(new_rids)
         if new_rids:
             created_records[slug] = [{"record_id": rid, "values": a_map[rid]} for rid in new_rids]
 
         # Duplicate detection: natural/unique key collisions across all post-run records of this object.
+        updated_unique_keys = {(m.object_slug, m.record_id, m.attribute) for m in updated_fields}
         unique_attrs = list((objects.get(slug) or {}).get("unique_attributes") or [])
         if slug == "deals" and "name" not in unique_attrs:
             unique_attrs.append("name")
@@ -93,7 +95,9 @@ def compute_crm_diff(
                 for tok in _natural_tokens(vals.get(attr)):
                     seen_key_to_rids.setdefault(tok, []).append(rid)
             for tok, rids in sorted(seen_key_to_rids.items()):
-                if len(rids) > 1 and any(rid in new_rids for rid in rids):
+                if len(rids) > 1 and any(
+                    rid in new_rid_set or (slug, rid, attr) in updated_unique_keys for rid in rids
+                ):
                     duplicate_records.append({"object_slug": slug, "attribute": attr, "key": tok, "record_ids": rids})
 
     b_notes = {n["note_id"]: n for n in before_state.get("notes") or []}
@@ -102,8 +106,8 @@ def compute_crm_diff(
     deleted_notes = sorted(b_notes.keys() - a_notes.keys())
 
     pipeline_entry_changes: list[dict[str, Any]] = []
-    b_pipes = before_state.get("pipelines") or before_state.get("lists") or {}
-    a_pipes = after_state.get("pipelines") or after_state.get("lists") or {}
+    b_pipes = before_state.get("pipelines") or {}
+    a_pipes = after_state.get("pipelines") or {}
     for pslug in sorted(set(b_pipes) | set(a_pipes)):
         be = {e["entry_id"]: e for e in (b_pipes.get(pslug) or {}).get("entries") or []}
         ae = {e["entry_id"]: e for e in (a_pipes.get(pslug) or {}).get("entries") or []}

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from functools import cached_property
 from pathlib import Path
 from typing import Any, ClassVar
@@ -148,10 +149,11 @@ class EvaluationSuite:
         template = self.prompts[name]
         if template.count("{{payload}}") != 1:
             raise ValueError(f"{name} prompt requires exactly one payload placeholder")
-        rendered = template.replace("{{payload}}", json.dumps(payload, ensure_ascii=False, allow_nan=False))
+        mapping: dict[str, str] = {"{{payload}}": json.dumps(payload, ensure_ascii=False, allow_nan=False)}
         for key, value in (replacements or {}).items():
-            rendered = rendered.replace("{{" + key + "}}", value)
-        return rendered
+            mapping["{{" + key + "}}"] = value
+        pattern = re.compile("|".join(re.escape(token) for token in mapping))
+        return pattern.sub(lambda match: mapping[match.group(0)], template)
 
     def revisions(self, harbor_version: str = "0.28.x", *, interface: Any = None) -> dict[str, str]:
         """Compute content-addressed revisions safely across installed external distributions."""

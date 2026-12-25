@@ -8,6 +8,17 @@ from pathlib import Path
 from typing import Any, ClassVar
 
 from ..harbor.types import McpServerSpec
+from ..path_safety import DEFAULT_POLICY
+
+KB_CORPUS_POLICY = DEFAULT_POLICY.extend(excluded_names=("drive_metadata.json", "sources.json"))
+
+
+def read_stage_content(path: Path) -> str | bytes:
+    raw = path.read_bytes()
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return raw
 
 
 @dataclass(frozen=True)

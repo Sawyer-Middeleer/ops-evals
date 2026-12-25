@@ -13,7 +13,7 @@ from ops_evals.primitives import digest, save_json
 from ops_evals.registry import InterfaceRegistry, SuiteRegistry
 from ops_evals.suite import HARBOR_BASE_DOCKERFILE, EvaluationSuite
 from ops_evals.traces import inspect_trajectory
-from ops_evals.validation import FORBIDDEN_LEAKAGE_KEYS, validate_suite
+from ops_evals.validation import validate_suite
 
 
 def test_inspect_trajectory_errors_loops_efforts_and_symlink_safety(tmp_path: Path):
@@ -125,7 +125,9 @@ def test_inspect_trajectory_errors_loops_efforts_and_symlink_safety(tmp_path: Pa
 
 
 def test_inspect_trajectory_mixed_resolved_and_relative_containment(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    trial_dir = tmp_path / "trial"
+    # Create an explicit symlinked ancestor above trial_dir so unresolved != resolved on every OS.
+    real_root = tmp_path / "real_root"
+    trial_dir = real_root / "trial"
     agent_dir = trial_dir / "agent"
     sub_dir = agent_dir / "nested"
     sub_dir.mkdir(parents=True)
@@ -134,22 +136,27 @@ def test_inspect_trajectory_mixed_resolved_and_relative_containment(tmp_path: Pa
         json.dumps({"schema_version": "ATIF-v1.7", "steps": [{"step_id": 1, "source": "agent", "message": "ok"}]}),
         encoding="utf-8",
     )
+    alias_root = tmp_path / "alias_root"
+    alias_root.symlink_to(real_root)
+    alias_agent = alias_root / "trial" / "agent"
+    alias_traj = alias_agent / "nested" / "trajectory.json"
+    assert str(alias_agent) != str(alias_agent.resolve())
 
-    # 1) Resolved containment_root + unresolved path (e.g. macOS /var -> /private/var)
-    summary_unresolved = inspect_trajectory(traj, containment_root=agent_dir.resolve())
+    # 1) Resolved containment_root + unresolved path through symlinked ancestor above root.
+    summary_unresolved = inspect_trajectory(alias_traj, containment_root=alias_agent.resolve())
     assert summary_unresolved["available"] is True
     assert summary_unresolved["step_count"] == 1
 
-    # 2) Unresolved containment_root + resolved path
-    summary_resolved = inspect_trajectory(traj.resolve(), containment_root=agent_dir)
+    # 2) Unresolved containment_root (through symlinked ancestor) + resolved path.
+    summary_resolved = inspect_trajectory(alias_traj.resolve(), containment_root=alias_agent)
     assert summary_resolved["available"] is True
 
-    # 3) Resolved containment_root + relative path
-    monkeypatch.chdir(trial_dir)
+    # 3) Resolved containment_root + relative path.
+    monkeypatch.chdir(alias_root / "trial")
     summary_rel = inspect_trajectory(Path("agent/nested/trajectory.json"), containment_root=agent_dir.resolve())
     assert summary_rel["available"] is True
 
-    # 4) Symlinked agent/ or symlinked trajectory.json still fails closed even with mixed resolution
+    # 4) Symlinked agent/ or symlinked trajectory.json still fails closed even with mixed resolution.
     outside = tmp_path / "outside.json"
     outside.write_text('{"steps": []}', encoding="utf-8")
     link_traj = agent_dir / "link.json"
@@ -312,8 +319,16 @@ def test_validate_suite_and_cli_validate_invariants(tmp_path: Path, capsys):
         == 1
     )
 
-    # Leakage in instruction.md or environment/ fails validation & CLI exits non-zero.
-    for key in FORBIDDEN_LEAKAGE_KEYS:
+    # Leakage in instruction.md or environment/ fails validation & CLI exits non-zero (hardcoded contract list).
+    expected_leak_keys = (
+        "oracle_submission",
+        "oracle_report",
+        "oracle_mcp_calls",
+        "allowed_scope",
+        "disallowed_sources",
+        "should_abstain",
+    )
+    for key in expected_leak_keys:
         leak_cls = _make_validatable_suite(tmp_path / f"leak-inst-{key}", leak_in_instruction=key)
         leak_rep = validate_suite(leak_cls())
         assert leak_rep["passed"] is False
@@ -326,9 +341,28 @@ def test_validate_suite_and_cli_validate_invariants(tmp_path: Path, capsys):
     leak_cli_out = json.loads(capsys.readouterr().out)
     assert leak_cli_out["passed"] is False
 
-    # Oracle failing fails validation.
+    # Symlink inside compiled environment/ must fail validation.
+    outside_secret = tmp_path / "outside-secret.txt"
+    outside_secret.write_text("secret\n", encoding="utf-8")
+
+    class _SymlinkEnvSuite(ok_cls):
+        def compile_candidate_task(self, case, dataset, snapshot, task_dir, **kw):
+            compiled = super().compile_candidate_task(case, dataset, snapshot, task_dir, **kw)
+            (task_dir / "environment" / "escape.txt").symlink_to(outside_secret)
+            return compiled
+
+    sym_rep = validate_suite(_SymlinkEnvSuite())
+    assert sym_rep["passed"] is False
+    assert any(
+        f["check"] == "zero_leakage" and any(lk["key"] == "symlink_denied" for lk in f["leaks"])
+        for f in sym_rep["failures"]
+    )
+
+    # Oracle failing fails validation with oracle_passed check.
     bad_oracle = _make_validatable_suite(tmp_path / "bad-oracle", oracle_passes=False)
-    assert validate_suite(bad_oracle())["passed"] is False
+    bad_oracle_rep = validate_suite(bad_oracle())
+    assert bad_oracle_rep["passed"] is False
+    assert bad_oracle_rep["failures"][0]["check"] == "oracle_passed"
 
     # Non-deterministic oracle fails validation.
     nondet_oracle = _make_validatable_suite(tmp_path / "nondet-oracle", oracle_deterministic=False)

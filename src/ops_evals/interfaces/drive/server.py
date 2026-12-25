@@ -13,9 +13,9 @@ from pathlib import Path
 from typing import Any
 
 try:
-    from ops_evals.interfaces.mcp_stdio import StdioMcpServer
+    from ops_evals.interfaces.mcp_stdio import StdioMcpServer, positive_int
 except ImportError:
-    from mcp_stdio import StdioMcpServer  # type: ignore[no-redef]
+    from mcp_stdio import StdioMcpServer, positive_int  # type: ignore[no-redef]
 
 IGNORED_METADATA_FILES = frozenset({"drive_metadata.json", "sources.json"})
 
@@ -68,21 +68,28 @@ def _load_drive_metadata(
     corpus_root: Path, metadata_path: Path | None = None
 ) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
     candidates: list[Path] = []
+    explicit = metadata_path is not None
     if metadata_path is not None:
         candidates.append(Path(metadata_path))
     else:
-        candidates.append(corpus_root.parent / "drive_metadata.json")
         candidates.append(corpus_root / "drive_metadata.json")
+        candidates.append(corpus_root.parent / "drive_metadata.json")
         candidates.append(corpus_root / "sources.json")
 
     raw: Any = None
     for candidate in candidates:
-        if candidate.is_file() and not candidate.is_symlink():
+        if candidate.is_symlink():
+            raise ValueError(f"drive metadata must not be a symlink: {candidate}")
+        if candidate.is_file():
             try:
                 raw = json.loads(candidate.read_text(encoding="utf-8"))
-                break
-            except Exception:
-                return [], {}
+            except (OSError, json.JSONDecodeError) as exc:
+                raise ValueError(f"invalid drive metadata JSON at {candidate}: {exc}") from exc
+            if not isinstance(raw, dict):
+                raise ValueError(f"drive metadata JSON at {candidate} must be an object")
+            break
+    if explicit and raw is None:
+        raise ValueError(f"drive metadata file does not exist: {metadata_path}")
 
     if not isinstance(raw, dict):
         return [], {}
@@ -220,11 +227,18 @@ def build_server(
                 }
         return {"drives": list(by_name.values())}
 
-    def _list_folder(args: dict[str, Any]) -> dict[str, Any]:
-        folder = str(args.get("folder") or "").strip().strip("/")
-        drive_filter = str(args.get("drive") or "").strip()
-        if ".." in folder.split("/"):
+    def _normalize_folder(raw_folder: Any) -> str:
+        folder_str = str(raw_folder or "").strip()
+        if "\\" in folder_str or folder_str.startswith("/"):
             raise ValueError("invalid folder path")
+        cleaned = folder_str.strip("/")
+        if cleaned and any(part in ("", ".", "..") for part in cleaned.split("/")):
+            raise ValueError("invalid folder path")
+        return cleaned
+
+    def _list_folder(args: dict[str, Any]) -> dict[str, Any]:
+        folder = _normalize_folder(args.get("folder"))
+        drive_filter = str(args.get("drive") or "").strip()
         prefix = (folder + "/") if folder else ""
         files = []
         subfolders: set[str] = set()
@@ -248,9 +262,9 @@ def build_server(
     def _search_files(args: dict[str, Any]) -> dict[str, Any]:
         query = str(args.get("query") or "").strip().casefold()
         drive_filter = str(args.get("drive") or "").strip()
-        folder = str(args.get("folder") or "").strip().strip("/")
+        folder = _normalize_folder(args.get("folder"))
         mime_filter = str(args.get("mime_type") or "").strip().casefold()
-        limit = max(1, int(args.get("limit") or 20))
+        limit = positive_int(args.get("limit"), "limit", 20, maximum=100)
         matches: list[dict[str, Any]] = []
         for rel, target in by_path.items():
             if drive_filter and not _matches_drive(rel, drive_filter):
@@ -289,13 +303,17 @@ def build_server(
         meta = _meta(rel)
         override = _override(rel)
         perms = override.get("permissions") if isinstance(override.get("permissions"), dict) else {}
+        editors = list(perms["editors"]) if "editors" in perms and perms["editors"] is not None else [meta["owner"]]
+        viewers = (
+            list(perms["viewers"]) if "viewers" in perms and perms["viewers"] is not None else ["workspace-members"]
+        )
         return {
             "file_id": meta["file_id"],
             "path": rel,
             "drive": meta["drive"],
             "scope": str(perms.get("scope") or "internal"),
-            "editors": list(perms.get("editors") or [meta["owner"]]),
-            "viewers": list(perms.get("viewers") or ["workspace-members"]),
+            "editors": editors,
+            "viewers": viewers,
             "external_sharing": bool(perms.get("external_sharing", False)),
         }
 
@@ -307,8 +325,8 @@ def build_server(
         raw_start = args.get("line_start")
         raw_limit = args.get("line_limit")
         if raw_start is not None or raw_limit is not None:
-            line_start = max(1, int(raw_start or 1))
-            line_limit = max(1, int(raw_limit or max(1, total_lines - line_start + 1)))
+            line_start = positive_int(raw_start, "line_start", 1)
+            line_limit = positive_int(raw_limit, "line_limit", max(1, total_lines - line_start + 1))
             sliced = lines[line_start - 1 : line_start - 1 + line_limit]
             content = "\n".join(sliced)
             return {

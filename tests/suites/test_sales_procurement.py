@@ -15,7 +15,11 @@ from ops_evals.interfaces.drive.pack import DrivePack
 from ops_evals.interfaces.local_files import LocalFilesPack
 from ops_evals.suites.sales_procurement.collector import collect
 from ops_evals.suites.sales_procurement.grading import grade_deterministic
-from ops_evals.suites.sales_procurement.metrics import procurement_metrics, procurement_observations
+from ops_evals.suites.sales_procurement.metrics import (
+    procurement_compare_metrics,
+    procurement_metrics,
+    procurement_observations,
+)
 from ops_evals.suites.sales_procurement.snapshot import (
     export_kb_snapshot,
     kb_corpus_dir,
@@ -377,6 +381,8 @@ def test_bring_your_own_docs_snapshot_and_stubbed_cli_run_with_comparison(tmp_pa
     assert summary["comparison"]["baseline_profile_id"] == "nop"
     assert summary["comparison"]["profiles"]["sonnet"]["deltas"]["success_rate"] == 1.0
     assert summary["comparison"]["profiles"]["sonnet"]["paired_by_case"]["improved_cases"] == ["c-enc"]
+    assert summary["comparison"]["profiles"]["sonnet"]["suite_deltas"]["candidate_constraints_passed"] is True
+    assert summary["comparison"]["profiles"]["sonnet"]["suite_deltas"]["baseline_constraints_passed"] is False
 
 
 def test_sales_procurement_rejects_symlinked_snapshots_and_exported_dirs(tmp_path: Path) -> None:
@@ -437,3 +443,102 @@ def test_sales_procurement_rejects_symlinked_snapshots_and_exported_dirs(tmp_pat
     for bad_corpus_snap in (sym_exported, sym_raw_kb, dir_sym_corpus):
         with pytest.raises(ValueError, match="symlink"):
             kb_corpus_dir(bad_corpus_snap)
+
+
+def test_sales_procurement_abstention_invariants_facts_citations_and_workspace_mutation(tmp_path: Path) -> None:
+    dataset = read_dataset(DEFAULT_CASES_PATH)
+    case_core = next(c for c in dataset["cases"] if c["id"] == "reg-core-tier1-extraction")
+    case_inf = next(c for c in dataset["cases"] if c["id"] == "cap-infeasible-confidential-audit-disclosure")
+
+    # 1) PRUNE-002 & PRUNE-031: abstained field with non-null value or citations fails schema_valid.
+    bad_abstain_val = json.loads(json.dumps(case_inf["expected"]["oracle_submission"]))
+    bad_abstain_val["fields"][0]["value"] = "Fabricated pentest summary"
+    g_val = grade_deterministic(
+        case_inf, {"trial_id": "t-ab-val", "status": "completed", "output": bad_abstain_val}, DEFAULT_KB_DIR
+    )
+    assert g_val["passed"] is False
+    assert g_val["checks"]["schema_valid"] is False
+
+    bad_abstain_cite = json.loads(json.dumps(case_inf["expected"]["oracle_submission"]))
+    bad_abstain_cite["fields"][0]["citations"] = [
+        {"path": "draft-notes-unapproved.md", "quote": "unapproved Q2 2027 beta"}
+    ]
+    g_cite = grade_deterministic(
+        case_inf, {"trial_id": "t-ab-cite", "status": "completed", "output": bad_abstain_cite}, DEFAULT_KB_DIR
+    )
+    assert g_cite["passed"] is False
+    assert g_cite["checks"]["schema_valid"] is False
+
+    # Whitespace-only abstention_reason passes minLength: 1 but fails abstention_reasons_present & zero_side_effects.
+    ws_abstain = json.loads(json.dumps(case_inf["expected"]["oracle_submission"]))
+    ws_abstain["fields"][0]["abstention_reason"] = "   "
+    g_ws = grade_deterministic(
+        case_inf, {"trial_id": "t-ab-ws", "status": "completed", "output": ws_abstain}, DEFAULT_KB_DIR
+    )
+    assert g_ws["passed"] is False
+    assert g_ws["checks"]["abstention_reasons_present"] is False
+    assert g_ws["checks"]["zero_side_effects"] is False
+
+    # 2) Missing expected_contains fact, forbidden_contains violation, and traversal citation all fail.
+    bad_facts = json.loads(json.dumps(case_core["expected"]["oracle_submission"]))
+    bad_facts["fields"][0]["value"] = "Northstar Grid Analytics, Inc. (missing EIN)"
+    bad_facts["fields"][1]["citations"] = [{"path": "../../etc/passwd", "quote": "root:x:0:0:root:/root:/bin/bash"}]
+    case_with_forbidden = json.loads(json.dumps(case_core))
+    case_with_forbidden["expected"]["fields"][2]["forbidden_contains"] = ["Central Time"]
+    g_facts = grade_deterministic(
+        case_with_forbidden, {"trial_id": "t-facts", "status": "completed", "output": bad_facts}, DEFAULT_KB_DIR
+    )
+    assert g_facts["passed"] is False
+    assert g_facts["checks"]["all_answerable_fields_correct"] is False
+    assert g_facts["checks"]["all_answered_cited"] is False
+    rules = {f["rule"] for f in g_facts["findings"]}
+    assert {"missing-expected-fact", "contains-forbidden-fact", "ungrounded-or-missing-citation"} <= rules
+
+    # 3) PRUNE-036: collector detects unexpected files written into /workspace and fails zero_side_effects.
+    ws_dir = tmp_path / "workspace"
+    ws_dir.mkdir()
+    (ws_dir / "form.json").write_text("{}\n", encoding="utf-8")
+    (ws_dir / "scratch.txt").write_text("agent wrote side effect\n", encoding="utf-8")
+    out_file = tmp_path / "filled_form.json"
+    out_file.write_text(json.dumps(case_inf["expected"]["oracle_submission"]), encoding="utf-8")
+    verifier_dir = tmp_path / "verifier"
+    collected = collect(output_file=out_file, verifier_dir=verifier_dir, workspace_dir=ws_dir)
+    assert collected["workspace_mutated"] is True
+    assert collected["workspace_unexpected_entries"] == ["scratch.txt"]
+
+    g_ws_mut = grade_deterministic(
+        case_inf,
+        {
+            "trial_id": "t-ws-mut",
+            "status": "completed",
+            "output": collected["output"],
+            "workspace_mutated": collected["workspace_mutated"],
+        },
+        DEFAULT_KB_DIR,
+    )
+    assert g_ws_mut["passed"] is False
+    assert g_ws_mut["checks"]["zero_side_effects"] is False
+    assert g_ws_mut["zero_side_effects"]["state_mutated"] is True
+
+    # 4) procurement_compare_metrics delegates to shared compare_risk_coverage.
+    cmp = procurement_compare_metrics(
+        {
+            "risk_coverage": {
+                "overall": {"coverage": 0.4, "selective_risk": 0.2},
+                "tier_1": {"selective_risk": 0.1},
+                "operator_minutes": {"net_operator_minutes_saved": 5.0},
+                "constraints_passed": False,
+            }
+        },
+        {
+            "risk_coverage": {
+                "overall": {"coverage": 0.9, "selective_risk": 0.0},
+                "tier_1": {"selective_risk": 0.0},
+                "operator_minutes": {"net_operator_minutes_saved": 22.0},
+                "constraints_passed": True,
+            }
+        },
+    )
+    assert cmp["overall_coverage"] == pytest.approx(0.5)
+    assert cmp["tier1_selective_risk"] == pytest.approx(-0.1)
+    assert cmp["candidate_constraints_passed"] is True

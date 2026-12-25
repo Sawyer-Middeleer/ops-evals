@@ -9,7 +9,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 from ..accounting import normalize_harbor_usage
-from ..path_safety import linked
+from ..path_safety import is_contained_regular_file, linked
 from ..primitives import read_json
 from ..traces import inspect_trajectory
 from .config import canonical_agent_signature, compile_agent_config
@@ -69,25 +69,6 @@ def _classify_status(raw: dict[str, Any]) -> tuple[str, str | None, str | None]:
     return "completed", None, None
 
 
-def _is_contained_regular_file(folder: Path, file_path: Path) -> bool:
-    """Reject symlinks/reparse points anywhere under folder or resolved paths escaping folder."""
-    if linked(file_path):
-        return False
-    current = file_path.parent
-    while current != folder:
-        if linked(current):
-            return False
-        if current == current.parent:
-            return False
-        current = current.parent
-    try:
-        resolved_folder = folder.resolve()
-        resolved_file = file_path.resolve()
-    except OSError:
-        return False
-    return resolved_file.is_relative_to(resolved_folder) and file_path.is_file()
-
-
 def _index_artifacts(trial_dir: Path) -> dict[str, dict[str, Any]]:
     indexed: dict[str, dict[str, Any]] = {}
     # Index agent-emitted artifacts first so post-agent verifier files always take precedence.
@@ -95,7 +76,7 @@ def _index_artifacts(trial_dir: Path) -> dict[str, dict[str, Any]]:
         if linked(folder) or not folder.is_dir():
             continue
         for file_path in sorted(folder.rglob("*")):
-            if not _is_contained_regular_file(folder, file_path):
+            if not is_contained_regular_file(folder, file_path):
                 continue
             rel = prefix + file_path.relative_to(folder).as_posix()
             data = file_path.read_bytes()
@@ -275,7 +256,7 @@ def parse_job_results(
             }
             agent_dir = entry / "agent"
             traj = agent_dir / "trajectory.json"
-            traj_valid = not linked(agent_dir) and agent_dir.is_dir() and _is_contained_regular_file(agent_dir, traj)
+            traj_valid = not linked(agent_dir) and agent_dir.is_dir() and is_contained_regular_file(agent_dir, traj)
             rel_trial = entry.relative_to(root).as_posix() if entry.is_relative_to(root) else str(entry)
             rel_traj = (
                 traj.relative_to(root).as_posix()

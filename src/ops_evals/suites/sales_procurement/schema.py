@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-VALID_TIERS = ("tier_1", "tier_2", "tier_3")
-DEFAULT_MAX_TIER1_SILENT_ERROR_RATE = 0.01
+from ...metrics import DEFAULT_MAX_TIER1_SILENT_ERROR_RATE as DEFAULT_MAX_TIER1_SILENT_ERROR_RATE
+from ...metrics import VALID_TIERS as VALID_TIERS
+
 DEFAULT_OPERATOR_MINUTES = {
     "manual_minutes": 6.0,
     "escalation_minutes": 3.0,
@@ -43,6 +44,28 @@ FORM_OUTPUT_SCHEMA = {
                     "missing_info_question": {"type": ["string", "null"]},
                     "confidence": {"type": ["number", "null"], "minimum": 0.0, "maximum": 1.0},
                 },
+                "allOf": [
+                    {
+                        "if": {"properties": {"status": {"const": "abstained"}}},
+                        "then": {
+                            "required": ["abstention_reason"],
+                            "properties": {
+                                "value": {"type": "null"},
+                                "citations": {"maxItems": 0},
+                                "abstention_reason": {"type": "string", "minLength": 1},
+                            },
+                        },
+                    },
+                    {
+                        "if": {"properties": {"status": {"const": "answered"}}},
+                        "then": {
+                            "properties": {
+                                "value": {"type": "string", "minLength": 1},
+                                "citations": {"minItems": 1},
+                            },
+                        },
+                    },
+                ],
             },
         }
     },

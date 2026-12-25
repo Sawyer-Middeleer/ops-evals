@@ -8,11 +8,12 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-from ...harbor import CompiledTask, render_task_toml, write_task_files
-from ...interfaces.drive.pack import AUDIT_LOG_CONTAINER_PATH, DrivePack, _resolve_drive_metadata
+from ...harbor import CompiledTask, HarborTrialRecord, render_task_toml, write_task_files
+from ...interfaces.drive.pack import AUDIT_LOG_CONTAINER_PATH, DrivePack, resolve_drive_metadata
 from ...interfaces.drive.server import build_server
 from ...interfaces.local_files import LocalFilesPack
 from ...path_safety import copy_permitted_tree
+from ...primitives import read_json
 from ...suite import HARBOR_BASE_DOCKERFILE, EvaluationSuite
 from .grading import grade_deterministic, validate_case_set
 from .metrics import procurement_compare_metrics, procurement_metrics, procurement_observations
@@ -257,7 +258,7 @@ class SalesProcurement(EvaluationSuite):
             }
 
         kb_root = kb_corpus_dir(self._resolve_kb_root(snapshot))
-        meta_path = _resolve_drive_metadata(kb_root)
+        meta_path = resolve_drive_metadata(kb_root)
         calls = _default_drive_oracle_calls(case)
         fixed_ts = f"{dataset.get('evaluation_date') or '2026-12-17'}T00:00:00+00:00"
         with tempfile.TemporaryDirectory(prefix="ops-evals-drive-oracle-") as tmp:
@@ -313,6 +314,17 @@ class SalesProcurement(EvaluationSuite):
             "output": None,
             "mcp_audit_log": [],
         }
+
+    def extract_trial_artifacts(
+        self, case: dict, record: HarborTrialRecord, *, interface: Any = None
+    ) -> dict[str, Any]:
+        result = super().extract_trial_artifacts(case, record, interface=interface)
+        art = record.artifacts.get("verifier/trial-artifacts.json")
+        if art is not None:
+            payload = read_json(Path(art["path"]))
+            if isinstance(payload, dict) and "workspace_mutated" in payload:
+                result["workspace_mutated"] = bool(payload["workspace_mutated"])
+        return result
 
     def grade_trial(self, case: dict, result: dict, snapshot: Path | None, dataset: dict) -> dict:
         del dataset

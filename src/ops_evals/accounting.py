@@ -172,7 +172,7 @@ def summarize_usage(records: list, expected: int) -> dict:
             "known_subtotal": sum(known) if known else None,
             "known_records": len(known),
             "expected_records": coverage,
-            "complete": len(known) == coverage == final_records,
+            "complete": len(known) == coverage == final_records if coverage else False,
         }
     costs = []
     source_counts: Counter[str] = Counter()

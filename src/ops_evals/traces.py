@@ -7,43 +7,7 @@ import json
 from pathlib import Path
 from typing import Any
 
-from .path_safety import linked
-
-
-def _is_contained_regular_file(folder: Path, file_path: Path) -> bool:
-    """Reject symlinks/reparse points under folder or resolved paths escaping folder."""
-    try:
-        resolved_folder = folder.resolve()
-        resolved_file = file_path.resolve()
-    except OSError:
-        return False
-    if linked(folder) or linked(resolved_folder) or linked(file_path) or linked(resolved_file):
-        return False
-    if resolved_file == resolved_folder or not resolved_file.is_relative_to(resolved_folder):
-        return False
-
-    rel = resolved_file.relative_to(resolved_folder)
-    cur = resolved_folder
-    for part in rel.parts:
-        cur = cur / part
-        if linked(cur):
-            return False
-
-    raw_start = file_path if file_path.is_absolute() else (Path.cwd() / file_path)
-    current = raw_start.parent
-    while True:
-        if linked(current):
-            return False
-        try:
-            if current.resolve() == resolved_folder:
-                break
-        except OSError:
-            return False
-        if current == current.parent:
-            return False
-        current = current.parent
-
-    return resolved_file.is_file()
+from .path_safety import is_contained_regular_file
 
 
 def _unavailable_summary() -> dict[str, Any]:
@@ -92,7 +56,7 @@ def inspect_trajectory(path: Path | None, *, containment_root: Path | None = Non
         return _unavailable_summary()
     file_path = Path(path)
     root = Path(containment_root) if containment_root is not None else file_path.parent
-    if not _is_contained_regular_file(root, file_path):
+    if not is_contained_regular_file(root, file_path):
         return _unavailable_summary()
     try:
         data = json.loads(file_path.read_text(encoding="utf-8"))

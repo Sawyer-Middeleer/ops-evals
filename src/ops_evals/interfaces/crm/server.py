@@ -8,9 +8,9 @@ from typing import Any
 
 try:
     from ops_evals.interfaces.crm.store import CrmStore
-    from ops_evals.interfaces.mcp_stdio import StdioMcpServer
+    from ops_evals.interfaces.mcp_stdio import StdioMcpServer, positive_int
 except ImportError:
-    from mcp_stdio import StdioMcpServer  # type: ignore[no-redef]
+    from mcp_stdio import StdioMcpServer, positive_int  # type: ignore[no-redef]
     from store import CrmStore  # type: ignore[no-redef]
 
 WRITE_TOOLS = frozenset(
@@ -25,13 +25,12 @@ WRITE_TOOLS = frozenset(
 )
 
 
-class _CrmMcpServer(StdioMcpServer):
-    """StdioMcpServer that marks both succeeded and failed write attempts in the audit log."""
-
-    def _append_audit(self, entry: dict[str, Any]) -> None:
-        if entry.get("tool") in WRITE_TOOLS and entry.get("ok") is False:
-            entry = {**entry, "write": True, "write_attempted": True, "op": entry["tool"]}
-        super()._append_audit(entry)
+def _parse_filter(raw: Any) -> dict[str, Any] | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise ValueError("filter must be a JSON object")
+    return raw
 
 
 def _audit_write(result: dict[str, Any], *, op: str, object_slug: str) -> dict[str, Any]:
@@ -44,7 +43,7 @@ def _audit_write(result: dict[str, Any], *, op: str, object_slug: str) -> dict[s
 
 def build_server(db_path: Path, *, audit_log: Path | None = None) -> StdioMcpServer:
     store = CrmStore(db_path)
-    server = _CrmMcpServer(name="crm", version="0.1.0", audit_log=audit_log)
+    server = StdioMcpServer(name="crm", version="0.1.0", audit_log=audit_log, write_tools=WRITE_TOOLS)
 
     server.register_tool(
         name="list_object_schemas",
@@ -78,7 +77,7 @@ def build_server(db_path: Path, *, audit_log: Path | None = None) -> StdioMcpSer
             "records": store.search_records(
                 str(a.get("query") or ""),
                 object_slug=str(a["object_slug"]) if a.get("object_slug") else None,
-                limit=int(a.get("limit") or 20),
+                limit=positive_int(a.get("limit"), "limit", 20, maximum=100),
             )
         },
     )
@@ -97,8 +96,8 @@ def build_server(db_path: Path, *, audit_log: Path | None = None) -> StdioMcpSer
         handler=lambda a: {
             "records": store.query_records(
                 str(a["object_slug"]),
-                filters=a.get("filter") if isinstance(a.get("filter"), dict) else None,
-                limit=int(a.get("limit") or 50),
+                filters=_parse_filter(a.get("filter")),
+                limit=positive_int(a.get("limit"), "limit", 50, maximum=100),
             )
         },
     )
@@ -227,7 +226,10 @@ def build_server(db_path: Path, *, audit_log: Path | None = None) -> StdioMcpSer
             "required": ["pipeline_slug"],
         },
         handler=lambda a: {
-            "entries": store.query_pipeline_entries(str(a["pipeline_slug"]), limit=int(a.get("limit") or 50))
+            "entries": store.query_pipeline_entries(
+                str(a["pipeline_slug"]),
+                limit=positive_int(a.get("limit"), "limit", 50, maximum=100),
+            )
         },
     )
     server.register_tool(

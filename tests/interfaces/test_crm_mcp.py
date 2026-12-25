@@ -589,3 +589,235 @@ def test_crm_pack_bundle_non_root_permissions_and_registry(tmp_path: Path) -> No
     reg = discover_interfaces()
     assert "crm" in reg.names()
     assert isinstance(reg.get("crm"), CrmPack)
+
+
+def test_crm_staged_container_boot_isolated_and_collector_standalone(tmp_path: Path) -> None:
+    snap_path = _seed_snapshot(tmp_path / "snapshot.json")
+    bundle = CrmPack().prepare_bundle(snap_path, case={}, dataset={})
+
+    stage_root = tmp_path / "container-stage"
+    for rel, content in bundle.extra_files.items():
+        dst = stage_root / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        if isinstance(content, bytes):
+            dst.write_bytes(content)
+        else:
+            dst.write_text(content, encoding="utf-8")
+
+    mcp_dir = stage_root / "environment" / "mcp" / "crm"
+    db_path = tmp_path / "isolated.sqlite3"
+    audit_log = tmp_path / "isolated.jsonl"
+    init_res = subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            str(mcp_dir / "store.py"),
+            "init",
+            "--snapshot",
+            str(mcp_dir / "snapshot.json"),
+            "--db",
+            str(db_path),
+        ],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert init_res.returncode == 0, init_res.stderr
+
+    proc = subprocess.Popen(
+        [sys.executable, "-I", str(mcp_dir / "server.py"), "--db", str(db_path), "--audit-log", str(audit_log)],
+        cwd=tmp_path,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
+    for req in (
+        {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05"}},
+        {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+        {
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {"name": "get_record", "arguments": {"object_slug": "companies", "record_id": "comp_acme"}},
+        },
+    ):
+        proc.stdin.write(json.dumps(req) + "\n")
+    proc.stdin.flush()
+    proc.stdin.close()
+    out = proc.stdout.read()
+    err = proc.stderr.read()
+    assert proc.wait(timeout=15) == 0, err
+    replies = {r["id"]: r for r in (json.loads(line) for line in out.splitlines() if line.strip())}
+    assert {t["name"] for t in replies[2]["result"]["tools"]} == EXPECTED_TOOLS
+    assert replies[3]["result"]["isError"] is False
+
+    # Standalone suites/crm/collector.py must also boot under python -I without ops_evals on sys.path.
+    collector_src = Path(__file__).resolve().parents[2] / "src" / "ops_evals" / "suites" / "crm" / "collector.py"
+    staged_collector = tmp_path / "collector.py"
+    staged_collector.write_text(collector_src.read_text(encoding="utf-8"), encoding="utf-8")
+    report_file = tmp_path / "crm_report.json"
+    report_file.write_text('{"actions": []}\n', encoding="utf-8")
+    verifier_dir = tmp_path / "verifier"
+    col_res = subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            str(staged_collector),
+            "--output-file",
+            str(report_file),
+            "--verifier-dir",
+            str(verifier_dir),
+            "--db",
+            str(db_path),
+            "--audit-log",
+            str(audit_log),
+        ],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert col_res.returncode == 0, col_res.stderr
+    artifacts = json.loads((verifier_dir / "trial-artifacts.json").read_text(encoding="utf-8"))
+    assert artifacts["valid_json"] is True
+    assert artifacts["after_state"]["schema_version"] == 1
+    assert len(artifacts["mcp_audit_log"]) == 1
+
+
+def test_crm_filter_semantics_write_validation_and_strict_mcp_bounds(tmp_path: Path) -> None:
+    snap_path = _seed_snapshot(tmp_path / "snapshot.json")
+    db_path = tmp_path / "state.sqlite3"
+    audit_log = tmp_path / "crm.jsonl"
+    init_db(snap_path, db_path)
+
+    responses = _call_stdio(
+        db_path,
+        audit_log,
+        [
+            {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05"}},
+            # Bare filter uses exact normalized matching (not substring): "Acme" != "Acme Logistics Corp".
+            {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "query_records",
+                    "arguments": {"object_slug": "companies", "filter": {"name": "Acme"}},
+                },
+            },
+            # $contains performs substring search.
+            {
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "query_records",
+                    "arguments": {"object_slug": "companies", "filter": {"name": {"$contains": "Acme"}}},
+                },
+            },
+            # $eq with empty string must NOT match populated records.
+            {
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {
+                    "name": "query_records",
+                    "arguments": {"object_slug": "companies", "filter": {"name": {"$eq": ""}}},
+                },
+            },
+            # Alias normalization on write ("domain" -> "domains" list).
+            {
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": {
+                    "name": "create_record",
+                    "arguments": {"object_slug": "companies", "values": {"name": "Helios", "domain": "helios.io"}},
+                },
+            },
+            # Missing required attribute on create_record rejected.
+            {
+                "jsonrpc": "2.0",
+                "id": 6,
+                "method": "tools/call",
+                "params": {
+                    "name": "create_record",
+                    "arguments": {"object_slug": "companies", "values": {"domains": ["x.io"]}},
+                },
+            },
+            # Broken record_reference target rejected.
+            {
+                "jsonrpc": "2.0",
+                "id": 7,
+                "method": "tools/call",
+                "params": {
+                    "name": "create_record",
+                    "arguments": {
+                        "object_slug": "contacts",
+                        "values": {"name": "Ghost", "company_id": "comp_missing"},
+                    },
+                },
+            },
+            # Non-object filter and invalid limit rejected.
+            {
+                "jsonrpc": "2.0",
+                "id": 8,
+                "method": "tools/call",
+                "params": {"name": "query_records", "arguments": {"object_slug": "companies", "filter": "bad"}},
+            },
+            {
+                "jsonrpc": "2.0",
+                "id": 9,
+                "method": "tools/call",
+                "params": {"name": "search_records", "arguments": {"query": "acme", "limit": 0}},
+            },
+            # Falsy non-object params and arguments rejected with -32602.
+            {"jsonrpc": "2.0", "id": 10, "method": "tools/call", "params": []},
+            {"jsonrpc": "2.0", "id": 11, "method": "tools/call", "params": {"name": "list_pipelines", "arguments": []}},
+        ],
+    )
+    by_id = {r["id"]: r for r in responses}
+    assert json.loads(by_id[2]["result"]["content"][0]["text"])["records"] == []
+    assert [r["record_id"] for r in json.loads(by_id[3]["result"]["content"][0]["text"])["records"]] == ["comp_acme"]
+    assert json.loads(by_id[4]["result"]["content"][0]["text"])["records"] == []
+    created = json.loads(by_id[5]["result"]["content"][0]["text"])
+    assert created["values"]["domains"] == ["helios.io"]
+    assert by_id[6]["result"]["isError"] is True
+    assert "missing required attribute 'name'" in by_id[6]["result"]["content"][0]["text"]
+    assert by_id[7]["result"]["isError"] is True
+    assert "references missing companies/comp_missing" in by_id[7]["result"]["content"][0]["text"]
+    assert by_id[8]["result"]["isError"] is True
+    assert "filter must be a JSON object" in by_id[8]["result"]["content"][0]["text"]
+    assert by_id[9]["result"]["isError"] is True
+    assert "limit must be an integer" in by_id[9]["result"]["content"][0]["text"]
+    assert by_id[10]["error"]["code"] == -32602
+    assert by_id[11]["error"]["code"] == -32602
+
+    # normalize_crm_export rejects AUTH_HEADER, duplicate note_id, duplicate entry_id, missing pipeline parent.
+    with pytest.raises(ValueError, match="secret-bearing"):
+        normalize_crm_export({"records": {"companies": []}, "auth_header": "Bearer x"})
+    with pytest.raises(ValueError, match="duplicate note_id"):
+        normalize_crm_export(
+            {
+                "records": {"companies": [{"record_id": "c1", "values": {"name": "A"}}]},
+                "notes": [
+                    {"note_id": "n1", "parent_object": "companies", "parent_record_id": "c1"},
+                    {"note_id": "n1", "parent_object": "companies", "parent_record_id": "c1"},
+                ],
+            }
+        )
+    with pytest.raises(ValueError, match="references missing record"):
+        normalize_crm_export(
+            {
+                "records": {"companies": [{"record_id": "c1", "values": {"name": "A"}}]},
+                "pipelines": {
+                    "p1": {
+                        "parent_object": "companies",
+                        "entries": [{"entry_id": "e1", "parent_record_id": "c_missing"}],
+                    }
+                },
+            }
+        )

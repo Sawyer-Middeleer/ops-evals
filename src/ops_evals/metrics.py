@@ -9,7 +9,11 @@ from decimal import Decimal, InvalidOperation
 from statistics import median
 from typing import Any
 
+from .grading import evaluate_checklist_pass
 from .primitives import digest
+
+VALID_TIERS = ("tier_1", "tier_2", "tier_3")
+DEFAULT_MAX_TIER1_SILENT_ERROR_RATE = 0.01
 
 DEFAULT_COST_RATIOS: tuple[float, ...] = (2.0, 5.0, 10.0, 20.0, 50.0, 200.0)
 EFFORT_ORDER: tuple[str, ...] = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
@@ -135,10 +139,10 @@ def checklist_summary(grades: list[dict[str, Any]], trial_ids: set[str] | None =
     all_items_passed = 0
     all_critical_passed = 0
     for items in by_trial.values():
-        if all(item.get("passed") is True for item in items):
+        items_ok, critical_ok = evaluate_checklist_pass(items)
+        if items_ok:
             all_items_passed += 1
-        critical = [item for item in items if item.get("tier") == "critical"]
-        if all(item.get("passed") is True for item in (critical or items)):
+        if critical_ok:
             all_critical_passed += 1
         for item in items:
             item_id = item["id"]
@@ -387,6 +391,43 @@ def _opt_delta(candidate: float | int | None, baseline: float | int | None) -> f
     return float(candidate) - float(baseline)
 
 
+def compare_risk_coverage(baseline: dict[str, Any], candidate: dict[str, Any]) -> dict[str, Any]:
+    """Compute suite-level Risk-Coverage and operator-minute comparison deltas."""
+    b_rc = baseline.get("risk_coverage") or {}
+    c_rc = candidate.get("risk_coverage") or {}
+    b_ov = b_rc.get("overall") or {}
+    c_ov = c_rc.get("overall") or {}
+    b_t1 = b_rc.get("tier_1") or {}
+    c_t1 = c_rc.get("tier_1") or {}
+    b_op = b_rc.get("operator_minutes") or {}
+    c_op = c_rc.get("operator_minutes") or {}
+    return {
+        "overall_coverage": _opt_delta(c_ov.get("coverage"), b_ov.get("coverage")),
+        "overall_selective_risk": _opt_delta(c_ov.get("selective_risk"), b_ov.get("selective_risk")),
+        "tier1_selective_risk": _opt_delta(c_t1.get("selective_risk"), b_t1.get("selective_risk")),
+        "net_operator_minutes_saved": _opt_delta(
+            c_op.get("net_operator_minutes_saved"), b_op.get("net_operator_minutes_saved")
+        ),
+        "baseline_constraints_passed": b_rc.get("constraints_passed"),
+        "candidate_constraints_passed": c_rc.get("constraints_passed"),
+    }
+
+
+def _reliability_headline(
+    profile_metrics: dict[str, Any], *, max_k_key: str | None = None
+) -> tuple[float | None, str | None, float | None]:
+    """Return (pass_at_1, max_k_key, pass_pow_k_exact) from a profile metrics block."""
+    rel = profile_metrics.get("reliability") or {}
+    pass_at_1 = (rel.get("pass_at_k") or {}).get("1")
+    pow_map = rel.get("pass_pow_k") or {}
+    key = max_k_key
+    if key is None:
+        keys = sorted(pow_map.keys(), key=int)
+        key = keys[-1] if keys else None
+    pow_exact = pow_map.get(key, {}).get("exact") if key else None
+    return pass_at_1, key, pow_exact
+
+
 def _complete_usd(metrics: dict[str, Any]) -> Decimal | None:
     est = (metrics.get("accounting") or {}).get("estimated_usd") or {}
     if not est.get("complete") or est.get("known_subtotal") is None:
@@ -419,11 +460,7 @@ def compare_profiles(
     base = by_profile[baseline_profile_id]
     base_usd = _complete_usd(base)
     base_usd_per_pass = _usd_per_pass(base_usd, int(base.get("passed") or 0))
-    base_rel = base.get("reliability") or {}
-    base_pass_at_1 = (base_rel.get("pass_at_k") or {}).get("1")
-    base_pow_keys = sorted((base_rel.get("pass_pow_k") or {}).keys(), key=int)
-    max_k_key = base_pow_keys[-1] if base_pow_keys else None
-    base_pow_exact = (base_rel.get("pass_pow_k") or {}).get(max_k_key, {}).get("exact") if max_k_key else None
+    base_pass_at_1, max_k_key, base_pow_exact = _reliability_headline(base)
     base_median_ms = (base.get("timing_ms") or {}).get("median")
 
     rows_by_profile_case: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
@@ -440,9 +477,7 @@ def compare_profiles(
         cand = by_profile[pid]
         cand_usd = _complete_usd(cand)
         cand_usd_per_pass = _usd_per_pass(cand_usd, int(cand.get("passed") or 0))
-        cand_rel = cand.get("reliability") or {}
-        cand_pass_at_1 = (cand_rel.get("pass_at_k") or {}).get("1")
-        cand_pow_exact = (cand_rel.get("pass_pow_k") or {}).get(max_k_key, {}).get("exact") if max_k_key else None
+        cand_pass_at_1, _, cand_pow_exact = _reliability_headline(cand, max_k_key=max_k_key)
         cand_median_ms = (cand.get("timing_ms") or {}).get("median")
 
         improved: list[str] = []
@@ -592,11 +627,7 @@ def effort_curves(
         else:
             confirmed = True if req_effort is None else None
 
-        rel = m.get("reliability") or {}
-        pass_at_1 = (rel.get("pass_at_k") or {}).get("1")
-        pow_keys = sorted((rel.get("pass_pow_k") or {}).keys(), key=int)
-        max_k_key = pow_keys[-1] if pow_keys else None
-        pass_pow_k_exact = (rel.get("pass_pow_k") or {}).get(max_k_key, {}).get("exact") if max_k_key else None
+        pass_at_1, _, pass_pow_k_exact = _reliability_headline(m)
 
         chk = m.get("checklists") or {}
         trials_with_chk = chk.get("trials_with_checklist") or 0

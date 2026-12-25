@@ -8,9 +8,11 @@ from copy import deepcopy
 from pathlib import Path
 from typing import Any
 
+from .grading import VALID_CHECKLIST_TIERS, VALID_JUDGE_MODES
 from .harbor import (
     MAX_TIMEOUT_SECONDS,
     MIN_TIMEOUT_SECONDS,
+    ProfileSpec,
     validate_profile,
     validate_profiles_bijective,
     validate_user_agent,
@@ -19,9 +21,31 @@ from .path_safety import file_manifest, linked
 from .primitives import digest, safe_id
 
 VALID_TASK_KINDS = frozenset({"capability", "regression"})
-VALID_JUDGE_MODES = frozenset({"rubric", "checklist", "both"})
 
-__all__ = ["digest", "expand_matrix", "plan_experiment", "validate_judge", "validate_profile"]
+__all__ = ["expand_matrix", "plan_experiment", "validate_judge"]
+
+
+def _materialized_profile(raw: dict[str, Any], spec: ProfileSpec) -> dict[str, Any]:
+    out = deepcopy(raw)
+    out["id"] = spec.id
+    out["agent"] = spec.agent
+    if spec.model is not None:
+        out["model"] = spec.model
+    if spec.reasoning_effort is not None:
+        out["reasoning_effort"] = spec.reasoning_effort
+    if spec.skills or "skills" in out:
+        out["skills"] = list(spec.skills)
+    if spec.prompt_template is not None:
+        out["prompt_template"] = spec.prompt_template
+    if spec.api_key_env is not None:
+        out["api_key_env"] = spec.api_key_env
+    if spec.agent_kwargs or "agent_kwargs" in out:
+        out["agent_kwargs"] = deepcopy(spec.agent_kwargs)
+    if spec.env or "env" in out:
+        out["env"] = dict(spec.env)
+    if spec.tags or "tags" in out:
+        out["tags"] = dict(spec.tags)
+    return out
 
 
 def _identity(value: object, name: str) -> str:
@@ -195,6 +219,8 @@ def plan_experiment(
         raise ValueError("profiles must be nonempty")
     validated_profiles = [validate_profile(profile) for profile in profiles]
     validate_profiles_bijective(validated_profiles)
+    profiles = [_materialized_profile(raw, spec) for raw, spec in zip(profiles, validated_profiles, strict=True)]
+    experiment["profiles"] = profiles
 
     if suite is not None and not suite.supports_oracle and any(p.agent == "oracle" for p in validated_profiles):
         raise ValueError(f"workflow {experiment['workflow']} does not support oracle profiles")
@@ -246,7 +272,7 @@ def plan_experiment(
                 not isinstance(item, dict)
                 or not isinstance(item.get("id"), str)
                 or not item["id"].strip()
-                or item.get("tier", "standard") not in ("critical", "standard")
+                or item.get("tier", "standard") not in VALID_CHECKLIST_TIERS
                 for item in checklist
             ):
                 raise ValueError(f"case {case_id} expected.checklist contains invalid entries")

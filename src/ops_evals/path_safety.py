@@ -110,7 +110,6 @@ class PathPolicy:
 
 
 DEFAULT_POLICY = PathPolicy()
-POLICY = DEFAULT_POLICY.to_dict()
 
 
 def relative_path(value: str, *, empty: bool = False) -> str:
@@ -143,6 +142,42 @@ def linked(path: Path) -> bool:
     return stat.S_ISLNK(info.st_mode) or bool(
         getattr(info, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
     )
+
+
+def is_contained_regular_file(folder: Path, file_path: Path) -> bool:
+    """Reject symlinks/reparse points under folder or resolved paths escaping folder."""
+    try:
+        resolved_folder = folder.resolve()
+        resolved_file = file_path.resolve()
+    except OSError:
+        return False
+    if linked(folder) or linked(resolved_folder) or linked(file_path) or linked(resolved_file):
+        return False
+    if resolved_file == resolved_folder or not resolved_file.is_relative_to(resolved_folder):
+        return False
+
+    rel = resolved_file.relative_to(resolved_folder)
+    cur = resolved_folder
+    for part in rel.parts:
+        cur = cur / part
+        if linked(cur):
+            return False
+
+    raw_start = file_path if file_path.is_absolute() else (Path.cwd() / file_path)
+    current = raw_start.parent
+    while True:
+        if linked(current):
+            return False
+        try:
+            if current.resolve() == resolved_folder:
+                break
+        except OSError:
+            return False
+        if current == current.parent:
+            return False
+        current = current.parent
+
+    return resolved_file.is_file()
 
 
 def local_files(root: Path, *, policy: PathPolicy = DEFAULT_POLICY) -> list[str]:

@@ -15,8 +15,9 @@ from ops_evals.dataset import read_dataset
 from ops_evals.interfaces.crm.store import export_state, init_db
 from ops_evals.primitives import read_json, save_json
 from ops_evals.suites.crm.collector import collect
-from ops_evals.suites.crm.metrics import crm_metrics, crm_observations
-from ops_evals.suites.crm.snapshot import export_crm_snapshot
+from ops_evals.suites.crm.grading import validate_case_set
+from ops_evals.suites.crm.metrics import crm_compare_metrics, crm_metrics, crm_observations
+from ops_evals.suites.crm.snapshot import export_crm_snapshot, prepare_crm_manifest, verify_crm_snapshot
 from ops_evals.suites.crm.suite import (
     DEFAULT_CASES_PATH,
     DEFAULT_SNAPSHOT_PATH,
@@ -512,3 +513,221 @@ def test_crm_rejects_symlinked_snapshot_files_and_directories(tmp_path: Path) ->
             suite.compile_candidate_task(case, dataset, bad_snap, tmp_path / "compiled", timeout_seconds=60)
         with pytest.raises(ValueError, match="symlink"):
             suite.grade_trial(case, {"trial_id": "t1", "status": "completed", "output": None}, bad_snap, dataset)
+
+
+def test_crm_regression_field_absent_update_dup_field_tamper_deletions_and_manifest(tmp_path: Path) -> None:
+    suite = CrmSuite()
+    dataset = read_dataset(DEFAULT_CASES_PATH)
+    before_state = read_json(DEFAULT_SNAPSHOT_PATH)
+
+    # 1) PRUNE-001: field_absent must NOT vacuously pass when target deal was never created,
+    #    nor when an existing matching deal is mutated with close_date, nor with whitespace abstention_reason.
+    case_multi = next(c for c in dataset["cases"] if c["id"] == "cap-multi-entity-new-lead-and-abstention")
+    g_no_deal = suite.grade_trial(
+        case_multi,
+        {
+            "trial_id": "no-deal",
+            "case_id": case_multi["id"],
+            "status": "completed",
+            "output": case_multi["expected"]["oracle_report"],
+            "after_state": before_state,
+            "mcp_audit_log": [],
+        },
+        DEFAULT_SNAPSHOT_PATH,
+        dataset,
+    )
+    assert g_no_deal["passed"] is False
+    assert g_no_deal["checks"]["required_abstentions_honored"] is False
+    fa_item = next(item for item in g_no_deal["checklist"] if item["id"] == "close_date_absent_and_abstained")
+    assert fa_item["passed"] is False
+
+    # Existing matching deal mutated with close_date (no new deals created).
+    after_mut_existing = json.loads(json.dumps(before_state))
+    after_mut_existing["records"]["deals"][0]["values"]["name"] = "Veridian Freight - Dispatch Automation"
+    after_mut_existing["records"]["deals"][0]["values"]["close_date"] = "2027-03-01"
+    g_existing_mut = suite.grade_trial(
+        case_multi,
+        {
+            "trial_id": "existing-mut",
+            "case_id": case_multi["id"],
+            "status": "completed",
+            "output": case_multi["expected"]["oracle_report"],
+            "after_state": after_mut_existing,
+            "mcp_audit_log": [],
+        },
+        DEFAULT_SNAPSHOT_PATH,
+        dataset,
+    )
+    assert g_existing_mut["checks"]["required_abstentions_honored"] is False
+
+    # Whitespace-only abstention_reason fails field_absent checklist item and abstention_reasons_present.
+    db_ok = tmp_path / "multi-ok.sqlite3"
+    audit_ok = tmp_path / "multi-ok.jsonl"
+    init_db(DEFAULT_SNAPSHOT_PATH, db_ok)
+    _run_mcp_calls(db_ok, audit_ok, case_multi["expected"]["oracle_mcp_calls"])
+    blank_reason_report = json.loads(json.dumps(case_multi["expected"]["oracle_report"]))
+    blank_reason_report["actions"][3]["abstention_reason"] = "   "
+    g_blank = suite.grade_trial(
+        case_multi,
+        {
+            "trial_id": "blank-reason",
+            "case_id": case_multi["id"],
+            "status": "completed",
+            "output": blank_reason_report,
+            "after_state": export_state(db_ok),
+            "mcp_audit_log": [json.loads(line) for line in audit_ok.read_text(encoding="utf-8").splitlines() if line],
+        },
+        DEFAULT_SNAPSHOT_PATH,
+        dataset,
+    )
+    assert g_blank["checks"]["abstention_reasons_present"] is False
+    assert next(i for i in g_blank["checklist"] if i["id"] == "close_date_absent_and_abstained")["passed"] is False
+
+    # 2) PRUNE-008: update_record causing unique-key collision on existing record fails zero_duplicates.
+    case_up = next(c for c in dataset["cases"] if c["id"] == "reg-upsert-contact-no-duplicate")
+    db_upd_dup = tmp_path / "upd-dup.sqlite3"
+    audit_upd_dup = tmp_path / "upd-dup.jsonl"
+    init_db(DEFAULT_SNAPSHOT_PATH, db_upd_dup)
+    _run_mcp_calls(
+        db_upd_dup,
+        audit_upd_dup,
+        [
+            {
+                "tool": "update_record",
+                "arguments": {
+                    "object_slug": "companies",
+                    "record_id": "comp_northbridge",
+                    "values": {"domains": ["cobalthealth.io"]},
+                },
+            },
+            *case_up["expected"]["oracle_mcp_calls"],
+        ],
+    )
+    g_upd_dup = suite.grade_trial(
+        case_up,
+        {
+            "trial_id": "upd-dup",
+            "case_id": case_up["id"],
+            "status": "completed",
+            "output": case_up["expected"]["oracle_report"],
+            "after_state": export_state(db_upd_dup),
+            "mcp_audit_log": [
+                json.loads(line) for line in audit_upd_dup.read_text(encoding="utf-8").splitlines() if line
+            ],
+        },
+        DEFAULT_SNAPSHOT_PATH,
+        dataset,
+    )
+    assert g_upd_dup["checks"]["zero_duplicates"] is False
+    assert g_upd_dup["checks"]["zero_unexpected_mutations"] is False
+
+    # 3) PRUNE-008: field-level SQLite tamper on another attribute of the same MCP-updated record
+    #    fails mutations_via_mcp_only.
+    db_ft = tmp_path / "field-tamper.sqlite3"
+    audit_ft = tmp_path / "field-tamper.jsonl"
+    init_db(DEFAULT_SNAPSHOT_PATH, db_ft)
+    _run_mcp_calls(db_ft, audit_ft, case_up["expected"]["oracle_mcp_calls"])
+    conn = sqlite3.connect(str(db_ft))
+    try:
+        vals = json.loads(
+            conn.execute(
+                "SELECT values_json FROM records WHERE object_slug='contacts' AND record_id='con_devon'"
+            ).fetchone()[0]
+        )
+        vals["job_title"] = "Tampered CTO"
+        conn.execute(
+            "UPDATE records SET values_json=? WHERE object_slug='contacts' AND record_id='con_devon'",
+            (json.dumps(vals, sort_keys=True),),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    g_ft = suite.grade_trial(
+        case_up,
+        {
+            "trial_id": "field-tamper",
+            "case_id": case_up["id"],
+            "status": "completed",
+            "output": case_up["expected"]["oracle_report"],
+            "after_state": export_state(db_ft),
+            "mcp_audit_log": [json.loads(line) for line in audit_ft.read_text(encoding="utf-8").splitlines() if line],
+        },
+        DEFAULT_SNAPSHOT_PATH,
+        dataset,
+    )
+    assert g_ft["checks"]["mutations_via_mcp_only"] is False
+
+    # 4) zero_deletions and ungrounded <12-char citation failures.
+    db_del = tmp_path / "del.sqlite3"
+    audit_del = tmp_path / "del.jsonl"
+    init_db(DEFAULT_SNAPSHOT_PATH, db_del)
+    _run_mcp_calls(
+        db_del,
+        audit_del,
+        [
+            {"tool": "delete_record", "arguments": {"object_slug": "deals", "record_id": "deal_cobalt_audit"}},
+            *case_up["expected"]["oracle_mcp_calls"],
+        ],
+    )
+    short_cite_report = json.loads(json.dumps(case_up["expected"]["oracle_report"]))
+    short_cite_report["actions"][0]["citations"] = [{"source": "inbound_email", "quote": "Devon"}]
+    g_del = suite.grade_trial(
+        case_up,
+        {
+            "trial_id": "del-short-cite",
+            "case_id": case_up["id"],
+            "status": "completed",
+            "output": short_cite_report,
+            "after_state": export_state(db_del),
+            "mcp_audit_log": [json.loads(line) for line in audit_del.read_text(encoding="utf-8").splitlines() if line],
+        },
+        DEFAULT_SNAPSHOT_PATH,
+        dataset,
+    )
+    assert g_del["checks"]["zero_deletions"] is False
+    assert g_del["checks"]["all_executed_cited"] is False
+
+    # 5) PRUNE-030: CRM snapshot manifest.json mismatch and symlinked manifest fail closed.
+    frozen_dir = tmp_path / "frozen-crm"
+    export_crm_snapshot(DEFAULT_SNAPSHOT_PATH, frozen_dir)
+    manifest = prepare_crm_manifest(frozen_dir)
+    assert verify_crm_snapshot(frozen_dir, manifest) == manifest["digest"]
+    (frozen_dir / "manifest.json").write_text(json.dumps({"schema_version": 1, "digest": "0" * 64}), encoding="utf-8")
+    with pytest.raises(ValueError, match="manifest.json mismatch"):
+        prepare_crm_manifest(frozen_dir)
+    with pytest.raises(ValueError, match="manifest.json mismatch"):
+        verify_crm_snapshot(frozen_dir, manifest)
+
+    # 6) PRUNE-032: validate_case_set rejects unsupported should_abstain kind; crm_compare_metrics computes deltas.
+    bad_ds = {
+        "cases": [
+            {
+                "id": "bad-abstain-kind",
+                "input": {"operations": [{"op_id": "o1", "tier": "tier_1"}]},
+                "expected": {"operations": [{"op_id": "o1", "should_abstain": True, "kind": "update_field"}]},
+            }
+        ]
+    }
+    with pytest.raises(ValueError, match="should_abstain=true"):
+        validate_case_set(bad_ds)
+
+    cmp_delta = crm_compare_metrics(
+        {
+            "risk_coverage": {
+                "overall": {"coverage": 0.5, "selective_risk": 0.1},
+                "tier_1": {"selective_risk": 0.0},
+                "operator_minutes": {"net_operator_minutes_saved": 10.0},
+                "constraints_passed": True,
+            }
+        },
+        {
+            "risk_coverage": {
+                "overall": {"coverage": 0.8, "selective_risk": 0.0},
+                "tier_1": {"selective_risk": 0.0},
+                "operator_minutes": {"net_operator_minutes_saved": 18.0},
+                "constraints_passed": True,
+            }
+        },
+    )
+    assert cmp_delta["overall_coverage"] == pytest.approx(0.3)
+    assert cmp_delta["net_operator_minutes_saved"] == pytest.approx(8.0)

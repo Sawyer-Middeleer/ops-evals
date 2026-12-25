@@ -10,12 +10,22 @@ import datetime as dt
 import json
 import re
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import Any
 
 TOOL_NAME_PATTERN = re.compile(r"^[a-z0-9_]{1,64}$")
 SUPPORTED_PROTOCOLS = ("2025-06-18", "2025-03-26", "2024-11-05")
+
+
+def positive_int(value: Any, name: str, default: int, *, maximum: int | None = None) -> int:
+    """Validate an optional positive integer argument (rejecting bools, zero, and negative values)."""
+    if value is None:
+        return default
+    if type(value) is not int or value < 1 or (maximum is not None and value > maximum):
+        bound = f"in 1..{maximum}" if maximum is not None else ">= 1"
+        raise ValueError(f"{name} must be an integer {bound}")
+    return value
 
 
 class StdioMcpServer:
@@ -27,10 +37,12 @@ class StdioMcpServer:
         name: str,
         version: str = "0.1.0",
         audit_log: Path | None = None,
+        write_tools: Iterable[str] = (),
     ) -> None:
         self.name = name
         self.version = version
         self.audit_log = Path(audit_log) if audit_log is not None else None
+        self.write_tools = frozenset(write_tools)
         self._tools: dict[str, tuple[dict[str, Any], Callable[[dict[str, Any]], Any]]] = {}
 
     def register_tool(
@@ -67,9 +79,15 @@ class StdioMcpServer:
         if not isinstance(method, str):
             return {"jsonrpc": "2.0", "id": msg_id, "error": {"code": -32600, "message": "Missing method"}}
 
-        params = msg.get("params") or {}
+        raw_params = msg.get("params")
+        if raw_params is None:
+            params: dict[str, Any] = {}
+        elif isinstance(raw_params, dict):
+            params = raw_params
+        else:
+            return {"jsonrpc": "2.0", "id": msg_id, "error": {"code": -32602, "message": "params must be object"}}
         if method == "initialize":
-            req_proto = params.get("protocolVersion") if isinstance(params, dict) else None
+            req_proto = params.get("protocolVersion")
             proto = req_proto if isinstance(req_proto, str) and req_proto else SUPPORTED_PROTOCOLS[0]
             return {
                 "jsonrpc": "2.0",
@@ -86,11 +104,15 @@ class StdioMcpServer:
             tools = [spec for spec, _ in self._tools.values()]
             return {"jsonrpc": "2.0", "id": msg_id, "result": {"tools": tools}}
         if method == "tools/call":
-            if not isinstance(params, dict) or not isinstance(params.get("name"), str):
+            if not isinstance(params.get("name"), str):
                 return {"jsonrpc": "2.0", "id": msg_id, "error": {"code": -32602, "message": "Missing tool name"}}
             tool_name = params["name"]
-            arguments = params.get("arguments") or {}
-            if not isinstance(arguments, dict):
+            raw_arguments = params.get("arguments")
+            if raw_arguments is None:
+                arguments: dict[str, Any] = {}
+            elif isinstance(raw_arguments, dict):
+                arguments = raw_arguments
+            else:
                 return {
                     "jsonrpc": "2.0",
                     "id": msg_id,
@@ -106,13 +128,17 @@ class StdioMcpServer:
             _, handler = self._tools[tool_name]
             try:
                 output = handler(arguments)
-                text = output if isinstance(output, str) else json.dumps(output, ensure_ascii=False, sort_keys=True)
-                audit_extra = (
-                    output.get("_audit") if isinstance(output, dict) and isinstance(output.get("_audit"), dict) else {}
-                )
+                audit_extra: dict[str, Any] = {}
+                payload_out = output
                 if isinstance(output, dict) and "_audit" in output:
-                    clean_output = {k: v for k, v in output.items() if k != "_audit"}
-                    text = json.dumps(clean_output, ensure_ascii=False, sort_keys=True)
+                    if isinstance(output.get("_audit"), dict):
+                        audit_extra = output["_audit"]
+                    payload_out = {k: v for k, v in output.items() if k != "_audit"}
+                text = (
+                    payload_out
+                    if isinstance(payload_out, str)
+                    else json.dumps(payload_out, ensure_ascii=False, sort_keys=True)
+                )
                 self._append_audit({"tool": tool_name, "arguments": arguments, "ok": True, **audit_extra})
                 return {
                     "jsonrpc": "2.0",
@@ -120,7 +146,15 @@ class StdioMcpServer:
                     "result": {"content": [{"type": "text", "text": text}], "isError": False},
                 }
             except Exception as exc:
-                self._append_audit({"tool": tool_name, "arguments": arguments, "ok": False, "error": str(exc)})
+                failure_entry: dict[str, Any] = {
+                    "tool": tool_name,
+                    "arguments": arguments,
+                    "ok": False,
+                    "error": str(exc),
+                }
+                if tool_name in self.write_tools:
+                    failure_entry.update({"write": True, "write_attempted": True, "op": tool_name})
+                self._append_audit(failure_entry)
                 return {
                     "jsonrpc": "2.0",
                     "id": msg_id,

@@ -6,24 +6,16 @@ from pathlib import Path
 from typing import Any
 
 from ...harbor.types import McpServerSpec
-from ...path_safety import DEFAULT_POLICY, linked, local_files
-from ..base import InterfaceBundle, InterfacePack
+from ...path_safety import linked, local_files
+from ..base import KB_CORPUS_POLICY, InterfaceBundle, InterfacePack, read_stage_content
 
 MCP_STDIO_PATH = Path(__file__).resolve().parents[1] / "mcp_stdio.py"
 SERVER_PATH = Path(__file__).resolve().with_name("server.py")
 AUDIT_LOG_CONTAINER_PATH = "/var/log/ops-evals-mcp/drive.jsonl"
-DRIVE_CORPUS_POLICY = DEFAULT_POLICY.extend(excluded_names=("drive_metadata.json", "sources.json"))
+DRIVE_CORPUS_POLICY = KB_CORPUS_POLICY
 
 
-def _read_stage_content(path: Path) -> str | bytes:
-    raw = path.read_bytes()
-    try:
-        return raw.decode("utf-8")
-    except UnicodeDecodeError:
-        return raw
-
-
-def _resolve_drive_metadata(snapshot: Path) -> Path | None:
+def resolve_drive_metadata(snapshot: Path) -> Path | None:
     for candidate in (snapshot / "drive_metadata.json", snapshot.parent / "drive_metadata.json"):
         if linked(candidate):
             raise ValueError(f"drive_metadata.json must not be a symlink: {candidate}")
@@ -53,14 +45,14 @@ class DrivePack(InterfacePack):
             "environment/mcp/drive/server.py": SERVER_PATH.read_text(encoding="utf-8"),
         }
         for rel in rel_files:
-            extra_files[f"environment/mcp-corpus/{rel}"] = _read_stage_content(root / rel)
+            extra_files[f"environment/mcp-corpus/{rel}"] = read_stage_content(root / rel)
 
         args: list[str] = [
             "/opt/ops-evals/mcp/drive/server.py",
             "--corpus",
             "/opt/ops-evals/mcp/drive/corpus",
         ]
-        metadata_file = _resolve_drive_metadata(root)
+        metadata_file = resolve_drive_metadata(root)
         if metadata_file is not None:
             extra_files["environment/mcp/drive/drive_metadata.json"] = metadata_file.read_text(encoding="utf-8")
             args.extend(["--metadata", "/opt/ops-evals/mcp/drive/drive_metadata.json"])

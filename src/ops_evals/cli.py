@@ -33,9 +33,16 @@ from .validation import validate_suite
 
 
 def _resolve_interface(suite, experiment: dict, interfaces: InterfaceRegistry):
-    iface_id = experiment.get("interface") or suite.default_interface
+    explicit = experiment.get("interface")
+    iface_id = explicit if explicit is not None else suite.default_interface
+    if not isinstance(iface_id, str) or iface_id not in suite.interfaces:
+        raise ValueError(
+            f"workflow {suite.workflow!r} does not support interface {iface_id!r}; supported: {list(suite.interfaces)}"
+        )
     if iface_id in interfaces.names():
         return interfaces.get(iface_id)
+    if explicit is not None and interfaces.names():
+        raise ValueError(f"Unknown evaluation interface: {iface_id!r}")
     return None
 
 
@@ -382,6 +389,8 @@ def _parser(campaigns: Mapping[str, Any]) -> argparse.ArgumentParser:
 
 def _compare_command(args, suites: SuiteRegistry) -> dict[str, Any]:
     if args.run is not None:
+        if args.baseline_run is not None or args.candidate_run is not None:
+            raise ValueError("specify either --run or --baseline-run/--candidate-run, not both")
         summary = read_json(args.run / "summary.json")
         plan = (summary.get("evidence") or {}).get("plan") or {}
         exp = plan.get("experiment") or {}
@@ -436,6 +445,17 @@ def _compare_command(args, suites: SuiteRegistry) -> dict[str, Any]:
         base_key: base_summary["by_profile"][base_pid],
         cand_key: cand_summary["by_profile"][cand_pid],
     }
+    base_specs = {
+        p["id"]: p for p in (base_plan.get("experiment") or {}).get("profiles", []) if isinstance(p, dict) and "id" in p
+    }
+    cand_specs = {
+        p["id"]: p for p in (cand_plan.get("experiment") or {}).get("profiles", []) if isinstance(p, dict) and "id" in p
+    }
+    merged_specs: dict[str, dict[str, Any]] = {}
+    if base_pid in base_specs:
+        merged_specs[base_key] = base_specs[base_pid]
+    if cand_pid in cand_specs:
+        merged_specs[cand_key] = cand_specs[cand_pid]
     merged_rows = [{**r, "profile_id": base_key} for r in base_summary["trials"] if r.get("profile_id") == base_pid] + [
         {**r, "profile_id": cand_key} for r in cand_summary["trials"] if r.get("profile_id") == cand_pid
     ]
@@ -445,6 +465,7 @@ def _compare_command(args, suites: SuiteRegistry) -> dict[str, Any]:
         merged_profiles,
         merged_rows,
         baseline_profile_id=base_key,
+        profile_specs=merged_specs or None,
         suite_compare=getattr(suite, "compare_metrics", None) if suite else None,
     )
 
@@ -484,13 +505,12 @@ def _run(args, *, suites: SuiteRegistry, interfaces: InterfaceRegistry):
     }
 
 
-def _regrade(args, suite, origin, plan, results, prior):
+def _regrade(args, suite, origin, plan, results, prior, *, card: dict | None):
     source = read_json(origin / "source.json")
     snapshot = Path(source["snapshot"]) if source.get("snapshot") else None
     if source.get("prompts_dir"):
         suite.set_prompts_dir(Path(source["prompts_dir"]))
     suite.verify(snapshot, plan["corpus"], source["files_digest"])
-    card = read_json(args.rate_card) if args.rate_card else None
     _price_candidates(plan, results, card)
     if args.rejudge:
         check_harbor_version(args.harbor_bin)
@@ -557,8 +577,9 @@ def _command(args, *, suites: SuiteRegistry, interfaces: InterfaceRegistry, camp
         grades = validate_human_reviews(read_json(args.reviews), results)
         all_grades = prior + grades
     else:
-        prior_updated = _reprice_prior_judges(prior, plan, read_json(args.rate_card) if args.rate_card else None)
-        grades = _regrade(args, suite, origin, plan, results, prior_updated)
+        card = read_json(args.rate_card) if args.rate_card else None
+        prior_updated = _reprice_prior_judges(prior, plan, card)
+        grades = _regrade(args, suite, origin, plan, results, prior_updated, card=card)
         all_grades = prior_updated + grades
     report = _report(args.out, suite, plan, results, all_grades, origin=origin)
     return {

@@ -453,7 +453,8 @@ oracle_mcp_calls:
     arguments:
       object_slug: deals
       filter:
-        name: Northbridge
+        name:
+          $contains: Northbridge
   - tool: list_notes
     arguments:
       parent_object: deals
