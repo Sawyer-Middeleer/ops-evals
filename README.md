@@ -89,7 +89,7 @@ ops-evals run \
   --out ./runs/crm-smoke
 ```
 
-Create a scrubbed frozen snapshot of your own docs or CRM export and freeze a reproducible experiment plan:
+Create a scrubbed frozen snapshot of your own docs or CRM export and freeze a reproducible experiment plan using your own external cases, snapshots, and prompts (keeping proprietary data and prompts outside this repository):
 
 ```bash
 ops-evals snapshot --workflow sales-procurement --source ./my-docs --revision rev-1 --out ./frozen-kb
@@ -97,8 +97,9 @@ ops-evals snapshot --workflow crm --source ./scrubbed-crm.json --revision rev-1 
 
 ops-evals plan \
   --experiment examples/sales-procurement/model-effort-matrix.json \
-  --dataset src/ops_evals/suites/sales_procurement/data/cases.md \
+  --dataset /path/to/private/cases.md \
   --snapshot ./frozen-kb \
+  --prompts-dir /path/to/private/prompts \
   --out ./run-plan.json
 ```
 
@@ -149,9 +150,13 @@ An experiment config can declare explicit `profiles` or a `matrix` (`models` × 
 
 See `examples/sales-procurement/model-effort-matrix.json` and `examples/crm/skill-ab-matrix.json` for ready-to-run templates.
 
-## Bringing Your Own Data or Tool Interfaces
+## Bringing Your Own Proprietary Data, Prompts, or Tool Interfaces
 
-- **Bring your own data (`--snapshot`):** Pass any local folder of docs to `sales-procurement` (with optional `drive_metadata.json` sidecar for drives, permissions, approval status, and revisions), or a scrubbed canonical CRM snapshot to `crm`. `ops_evals.path_safety` prunes VCS directories, `.env*` files, private keys, and symlinks before anything reaches a container.
+The packaged `src/ops_evals/suites/*/data/` directories hold only **minimal synthetic smoke-test fixtures** and thin, neutral starter prompts so `pytest`, `ops-evals validate`, and quickstart demos work out of the box. For real firm or client workflows, keep proprietary artifacts outside this repository:
+
+- **Bring your own data (`--dataset` and `--snapshot`):** Pass your own Markdown/JSON case sheets via `--dataset`, and either a local docs folder (with optional `drive_metadata.json` sidecar) or a scrubbed CRM JSON snapshot via `--snapshot`. `ops_evals.path_safety` prunes VCS directories, `.env*` files, private keys, and symlinks before anything reaches a container.
+- **Bring your own prompts (`--prompts-dir` or `experiment.prompts_dir`):** Pass an external directory containing `candidate.md` (and optionally `judge.md` / `user_persona.md`) to override the neutral starter templates. External prompt files are symlink-checked and hashed directly into `workflow_revision` and `plan_id`.
+- **Bring your own skills (`skills`):** Point profile or `matrix.skill_variants` entries at local skill directories; each directory is SHA-256 hashed into `plan.json` (`skill_digests`).
 - **Bring your own tool interface (`InterfacePack`):** Register a custom `ops_evals.interfaces` entry point that bundles a deterministic `stdio` MCP server (wired automatically into Harbor's `[[environment.mcp_servers]]`) while reusing the existing suites, host-side graders, and metrics.
 - **Add a private suite (`EvaluationSuite`):** Subclass `ops_evals.EvaluationSuite` in your own repository and register it under `[project.entry-points."ops_evals.suites"]`.
 

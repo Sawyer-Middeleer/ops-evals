@@ -39,6 +39,18 @@ def _resolve_interface(suite, experiment: dict, interfaces: InterfaceRegistry):
     return None
 
 
+def _resolve_prompts_dir(cli_prompts_dir: Path | None, experiment: dict, *, base_dir: Path) -> Path | None:
+    if cli_prompts_dir is not None:
+        return Path(cli_prompts_dir)
+    raw = experiment.get("prompts_dir")
+    if raw is None:
+        return None
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError("experiment.prompts_dir must be a nonempty path string")
+    candidate = Path(raw)
+    return candidate if candidate.is_absolute() else (base_dir / candidate)
+
+
 def _prepare(
     args,
     *,
@@ -49,6 +61,10 @@ def _prepare(
     experiment_path = Path(args.experiment)
     experiment, dataset = read_json(experiment_path), read_dataset(Path(args.dataset))
     suite = suites.get(experiment["workflow"])
+    prompts_dir = _resolve_prompts_dir(getattr(args, "prompts_dir", None), experiment, base_dir=experiment_path.parent)
+    if prompts_dir is not None:
+        suite.set_prompts_dir(prompts_dir)
+        experiment["prompts_dir"] = str(prompts_dir.resolve())
     interface = _resolve_interface(suite, experiment, interfaces)
     experiment.update(suite.revisions(harbor_version=harbor_version, interface=interface))
     if experiment.get("judge") is None:
@@ -300,6 +316,11 @@ def _parser(campaigns: Mapping[str, Any]) -> argparse.ArgumentParser:
     validate.add_argument("--interface", help="Interface ID (defaults to suite default_interface)")
     validate.add_argument("--dataset", type=Path, help="Dataset path (defaults to suite default_dataset_path)")
     validate.add_argument("--snapshot", type=Path, help="Snapshot path (defaults to suite default_snapshot_path)")
+    validate.add_argument(
+        "--prompts-dir",
+        type=Path,
+        help="Optional directory of external prompt templates (candidate.md, judge.md) overriding suite defaults",
+    )
 
     snapshot = sub.add_parser("snapshot", help="Export immutable inputs for a workflow")
     snapshot.add_argument("--workflow", required=True)
@@ -312,6 +333,11 @@ def _parser(campaigns: Mapping[str, Any]) -> argparse.ArgumentParser:
         command.add_argument("--experiment", required=True, type=Path)
         command.add_argument("--dataset", required=True, type=Path, help="Markdown case sheet or JSON dataset")
         command.add_argument("--snapshot", type=Path)
+        command.add_argument(
+            "--prompts-dir",
+            type=Path,
+            help="Optional directory of external prompt templates (candidate.md, judge.md) overriding suite defaults",
+        )
         command.add_argument("--out", required=True, type=Path)
         if name == "run":
             _harbor_arguments(command)
@@ -437,6 +463,7 @@ def _run(args, *, suites: SuiteRegistry, interfaces: InterfaceRegistry):
         args.out / "source.json",
         {
             "snapshot": str(args.snapshot.resolve()) if args.snapshot else None,
+            "prompts_dir": experiment.get("prompts_dir"),
             "files_digest": files_digest,
             "started_at": datetime.now(UTC).isoformat(),
             "run_id": run_id,
@@ -460,6 +487,8 @@ def _run(args, *, suites: SuiteRegistry, interfaces: InterfaceRegistry):
 def _regrade(args, suite, origin, plan, results, prior):
     source = read_json(origin / "source.json")
     snapshot = Path(source["snapshot"]) if source.get("snapshot") else None
+    if source.get("prompts_dir"):
+        suite.set_prompts_dir(Path(source["prompts_dir"]))
     suite.verify(snapshot, plan["corpus"], source["files_digest"])
     card = read_json(args.rate_card) if args.rate_card else None
     _price_candidates(plan, results, card)
@@ -480,7 +509,13 @@ def _validate_command(args, *, suites: SuiteRegistry, interfaces: InterfaceRegis
     if dataset_path is None:
         raise ValueError(f"workflow {suite.workflow!r} has no default dataset; pass --dataset")
     snapshot_path = args.snapshot if args.snapshot is not None else suite.default_snapshot_path()
-    return validate_suite(suite, dataset=dataset_path, snapshot=snapshot_path, interface=interface)
+    return validate_suite(
+        suite,
+        dataset=dataset_path,
+        snapshot=snapshot_path,
+        interface=interface,
+        prompts_dir=args.prompts_dir,
+    )
 
 
 def _command(args, *, suites: SuiteRegistry, interfaces: InterfaceRegistry, campaigns: Mapping[str, Any]):

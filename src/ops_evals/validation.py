@@ -57,8 +57,11 @@ def validate_suite(
     dataset: dict[str, Any] | Path | None = None,
     snapshot: Path | None = None,
     interface: Any = None,
+    prompts_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Validate dataset preparation, zero label leakage, deterministic oracle grading, and nop rejection."""
+    if prompts_dir is not None:
+        suite.set_prompts_dir(prompts_dir)
     if dataset is None:
         default_ds = suite.default_dataset_path()
         if default_ds is None:
@@ -141,7 +144,7 @@ def validate_suite(
                 }
             )
 
-    return {
+    report: dict[str, Any] = {
         "workflow": suite.workflow,
         "interface": getattr(interface, "id", suite.default_interface),
         "corpus_digest": corpus_manifest.get("digest"),
@@ -151,3 +154,6 @@ def validate_suite(
         "cases": case_reports,
         "failures": failures,
     }
+    if prompts_dir is not None:
+        report["prompts_dir"] = str(Path(prompts_dir).resolve())
+    return report

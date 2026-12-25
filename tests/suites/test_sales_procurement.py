@@ -26,12 +26,12 @@ from ops_evals.suites.sales_procurement.suite import DEFAULT_CASES_PATH, DEFAULT
 from ops_evals.validation import validate_suite
 
 
-def test_all_8_oracle_submissions_pass_across_interfaces_and_checklist_evidence():
+def test_smoke_oracle_submissions_pass_across_interfaces_and_checklist_evidence():
     suite = SalesProcurement()
     dataset = read_dataset(DEFAULT_CASES_PATH)
-    assert len(dataset["cases"]) == 8
-    assert sum(1 for c in dataset["cases"] if c.get("task_kind") == "regression") == 3
-    assert sum(1 for c in dataset["cases"] if c.get("task_kind") == "capability") == 5
+    assert len(dataset["cases"]) == 4
+    assert sum(1 for c in dataset["cases"] if c.get("task_kind") == "regression") == 1
+    assert sum(1 for c in dataset["cases"] if c.get("task_kind") == "capability") == 3
     suite.prepare(dataset, DEFAULT_KB_DIR)
 
     rows = []
@@ -149,7 +149,7 @@ def test_multi_turn_checklist_all_criteria_and_infeasible_zero_side_effects():
     for iface in (LocalFilesPack(), DrivePack()):
         report = validate_suite(suite, interface=iface)
         assert report["passed"] is True, (iface.id, report["failures"])
-        assert report["case_count"] == 8
+        assert report["case_count"] == 4
 
 
 def test_compile_task_for_both_interfaces_isolates_drive_metadata_and_sets_non_root(tmp_path: Path):

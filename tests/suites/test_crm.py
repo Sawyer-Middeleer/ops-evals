@@ -64,12 +64,12 @@ def _run_mcp_calls(db_path: Path, audit_log: Path, calls: list[dict], *, allow_e
             assert not (msg.get("result") or {}).get("isError"), msg
 
 
-def test_crm_all_8_oracle_cases_pass_with_checklist_evidence_and_risk_coverage(tmp_path: Path) -> None:
+def test_crm_smoke_oracle_cases_pass_with_checklist_evidence_and_risk_coverage(tmp_path: Path) -> None:
     suite = CrmSuite()
     dataset = read_dataset(DEFAULT_CASES_PATH)
-    assert len(dataset["cases"]) == 8
-    assert sum(1 for c in dataset["cases"] if c.get("task_kind") == "regression") == 3
-    assert sum(1 for c in dataset["cases"] if c.get("task_kind") == "capability") == 5
+    assert len(dataset["cases"]) == 4
+    assert sum(1 for c in dataset["cases"] if c.get("task_kind") == "regression") == 2
+    assert sum(1 for c in dataset["cases"] if c.get("task_kind") == "capability") == 2
     suite.prepare(dataset, DEFAULT_SNAPSHOT_PATH)
 
     rows = []
@@ -112,8 +112,8 @@ def test_crm_all_8_oracle_cases_pass_with_checklist_evidence_and_risk_coverage(t
     metrics = crm_metrics(rows)
     rc = metrics["risk_coverage"]
     assert rc["constraints_passed"] is True
-    assert rc["overall"]["coverage"] == pytest.approx(11 / 17)
-    assert rc["overall"]["abstained"] == 6
+    assert rc["overall"]["coverage"] == pytest.approx(6 / 10)
+    assert rc["overall"]["abstained"] == 4
     assert rc["overall"]["selective_risk"] == 0.0
     assert rc["operator_minutes"]["net_operator_minutes_saved"] > 0
 
@@ -324,8 +324,7 @@ def test_crm_catches_direct_sqlite_tampering_duplicates_and_silent_abstention_mu
     assert g_tamper["passed"] is False
     assert g_tamper["checks"]["mutations_via_mcp_only"] is False
 
-    # 2) Duplicate acme.com company creation via create_record.
-    case_alias = next(c for c in dataset["cases"] if c["id"] == "cap-multi-turn-company-alias-and-note")
+    # 2) Duplicate cobalthealth.io company creation via create_record.
     db_dup = tmp_path / "dup.sqlite3"
     audit_dup = tmp_path / "dup.jsonl"
     init_db(DEFAULT_SNAPSHOT_PATH, db_dup)
@@ -335,18 +334,21 @@ def test_crm_catches_direct_sqlite_tampering_duplicates_and_silent_abstention_mu
         [
             {
                 "tool": "create_record",
-                "arguments": {"object_slug": "companies", "values": {"name": "Acme Inc.", "domains": ["acme.com"]}},
+                "arguments": {
+                    "object_slug": "companies",
+                    "values": {"name": "Cobalt Duplicate", "domains": ["cobalthealth.io"]},
+                },
             },
-            *case_alias["expected"]["oracle_mcp_calls"],
+            *case_up["expected"]["oracle_mcp_calls"],
         ],
     )
     g_dup = suite.grade_trial(
-        case_alias,
+        case_up,
         {
             "trial_id": "dup-1",
-            "case_id": case_alias["id"],
+            "case_id": case_up["id"],
             "status": "completed",
-            "output": case_alias["expected"]["oracle_report"],
+            "output": case_up["expected"]["oracle_report"],
             "after_state": export_state(db_dup),
             "mcp_audit_log": [json.loads(line) for line in audit_dup.read_text(encoding="utf-8").splitlines() if line],
         },
@@ -476,7 +478,7 @@ def test_crm_snapshot_normalization_secret_symlink_guards_and_compiled_task(tmp_
 
     validation = validate_suite(suite)
     assert validation["passed"] is True, validation["failures"]
-    assert validation["case_count"] == 8
+    assert validation["case_count"] == 4
 
 
 def test_crm_rejects_symlinked_snapshot_files_and_directories(tmp_path: Path) -> None:
