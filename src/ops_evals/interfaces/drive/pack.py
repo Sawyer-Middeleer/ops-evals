@@ -9,6 +9,7 @@ from ...harbor.types import McpServerSpec
 from ...path_safety import linked, local_files
 from ..base import KB_CORPUS_POLICY, InterfaceBundle, InterfacePack, read_stage_content
 
+DOC_TEXT_PATH = Path(__file__).resolve().parents[1] / "doc_text.py"
 MCP_STDIO_PATH = Path(__file__).resolve().parents[1] / "mcp_stdio.py"
 SERVER_PATH = Path(__file__).resolve().with_name("server.py")
 AUDIT_LOG_CONTAINER_PATH = "/var/log/ops-evals-mcp/drive.jsonl"
@@ -41,6 +42,7 @@ class DrivePack(InterfacePack):
         root = Path(snapshot)
         rel_files = local_files(root, policy=DRIVE_CORPUS_POLICY)
         extra_files: dict[str, str | bytes] = {
+            "environment/mcp/drive/doc_text.py": DOC_TEXT_PATH.read_text(encoding="utf-8"),
             "environment/mcp/drive/mcp_stdio.py": MCP_STDIO_PATH.read_text(encoding="utf-8"),
             "environment/mcp/drive/server.py": SERVER_PATH.read_text(encoding="utf-8"),
         }

@@ -17,12 +17,15 @@ from .primitives import digest, read_json
 ENGINE_ROOT = Path(__file__).resolve().parent
 
 # Shared byte-identical base image layer cached across tasks so built-in Harbor CLI harnesses
-# (codex, claude-code, antigravity-cli, hermes) have curl, git, ripgrep, and Node 22 ready.
+# (codex, claude-code, antigravity-cli, hermes) and Drive/local-files doc readers have curl, git,
+# ripgrep, Node 22, pypdf, poppler-utils, antiword, and tesseract-ocr ready.
 HARBOR_BASE_DOCKERFILE = """FROM python:3.12-slim
 RUN apt-get update \\
- && apt-get install -y --no-install-recommends bash ca-certificates curl git ripgrep \\
+ && apt-get install -y --no-install-recommends \\
+    antiword bash ca-certificates curl git poppler-utils ripgrep tesseract-ocr \\
  && curl -fsSL https://deb.nodesource.com/setup_22.x | bash - \\
  && apt-get install -y --no-install-recommends nodejs \\
+ && pip install --no-cache-dir "pypdf>=5,<7" \\
  && rm -rf /var/lib/apt/lists/* \\
  && groupadd --gid 10001 opsagent \\
  && useradd --uid 10001 --gid 10001 --create-home --shell /bin/bash opsagent \\
