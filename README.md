@@ -47,7 +47,7 @@ harbor --version
 ```
 
 - **Execution backend:** Local Docker (`--env docker`) or [Modal](https://modal.com/) (`--env modal`, serverless cloud sandboxes authenticated via `modal setup`).
-- **Provider credentials:** Export your provider API key (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, etc.) in the shell environment—keys are passed only via runtime subprocess `env` and are never written to task files or job configs.
+- **Provider credentials:** Export your provider API key (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, etc.) or native subscription auth env vars (`CLAUDE_FORCE_OAUTH=1` + `CLAUDE_CODE_OAUTH_TOKEN`, `CODEX_FORCE_AUTH_JSON=1` / `CODEX_AUTH_JSON_PATH`, or `AGY_OAUTH_TOKEN_PATH` / `AGY_FORCE_OAUTH=1` for Antigravity CLI OAuth files) in the shell environment—credentials are passed only via runtime subprocess `env` and are never written to task files or job configs.
 
 ## Quickstart
 
