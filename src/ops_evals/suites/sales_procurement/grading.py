@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import hashlib
+import json
 from pathlib import Path
 from typing import Any
 
 import jsonschema
 
 from ...grading import VALID_CHECKLIST_TIERS, checklist_grade, zero_side_effects_check
+from ...interfaces.doc_text import extract_document_text, normalize_text
+from ...interfaces.drive.pack import resolve_drive_metadata
 from ...path_safety import permitted, relative_path
 from .schema import FORM_OUTPUT_SCHEMA, VALID_TIERS
 
@@ -117,20 +120,52 @@ def validate_case_set(dataset: dict[str, Any]) -> None:
 
 
 def _normalize(text: str) -> str:
-    return " ".join(text.split())
+    return normalize_text(text)
 
 
-def _read_kb_doc(kb_root: Path, doc_path: str) -> str | None:
+def _load_extracted_text_overrides(kb_root: Path) -> dict[str, str]:
     try:
-        relative_path(doc_path)
+        meta_path = resolve_drive_metadata(kb_root)
+    except ValueError:
+        return {}
+    if meta_path is None:
+        return {}
+    try:
+        raw = json.loads(meta_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    files = raw.get("files") if isinstance(raw.get("files"), dict) else raw
+    if not isinstance(files, dict):
+        return {}
+    overrides: dict[str, str] = {}
+    for rel, entry in files.items():
+        if isinstance(entry, dict) and isinstance(entry.get("extracted_text"), str):
+            overrides[str(rel)] = entry["extracted_text"]
+    return overrides
+
+
+def _read_kb_doc(
+    kb_root: Path,
+    doc_path: str,
+    *,
+    extracted_text_overrides: dict[str, str] | None = None,
+) -> str | None:
+    try:
+        rel = relative_path(doc_path)
     except ValueError:
         return None
-    if not permitted(doc_path):
+    if not permitted(rel):
         return None
-    target = kb_root / doc_path
+    target = kb_root / rel
     if not target.is_file() or target.is_symlink() or not target.resolve().is_relative_to(kb_root.resolve()):
         return None
-    return target.read_text(encoding="utf-8")
+    override = (extracted_text_overrides or {}).get(rel)
+    try:
+        return extract_document_text(target, extracted_text_override=override)
+    except ValueError:
+        return None
 
 
 def _verify_citations(
@@ -139,6 +174,7 @@ def _verify_citations(
     *,
     allowed_sources: list[str] | None = None,
     disallowed_sources: list[str] | None = None,
+    extracted_text_overrides: dict[str, str] | None = None,
 ) -> tuple[bool, bool, list[str]]:
     """Return (any_valid_quote, authoritative_source_ok, cited_paths)."""
     if not isinstance(citations, list) or not citations:
@@ -155,7 +191,7 @@ def _verify_citations(
         quote = citation.get("quote")
         if not isinstance(doc_path, str) or not isinstance(quote, str):
             continue
-        text = _read_kb_doc(kb_root, doc_path)
+        text = _read_kb_doc(kb_root, doc_path, extracted_text_overrides=extracted_text_overrides)
         if text is None:
             continue
         norm_quote = _normalize(quote)
@@ -330,6 +366,7 @@ def grade_deterministic(case: dict[str, Any], result: dict[str, Any], kb_root: P
     raw_output = result.get("output")
     completed = result.get("status") == "completed"
     audit_entries = result.get("mcp_audit_log") or []
+    extracted_overrides = _load_extracted_text_overrides(kb_root)
 
     schema_errors = (
         list(_OUTPUT_VALIDATOR.iter_errors(raw_output)) if (completed and isinstance(raw_output, dict)) else ["invalid"]
@@ -443,6 +480,7 @@ def grade_deterministic(case: dict[str, Any], result: dict[str, Any], kb_root: P
             kb_root,
             allowed_sources=exp.get("expected_sources"),
             disallowed_sources=exp.get("disallowed_sources"),
+            extracted_text_overrides=extracted_overrides,
         )
         cited_paths_by_field[fid] = cited_paths
         cited_ok = any_valid_quote and source_ok

@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import shutil
 from pathlib import Path
 
 from ...interfaces.base import KB_CORPUS_POLICY as KB_PATH_POLICY
+from ...interfaces.drive.pack import resolve_drive_metadata
 from ...path_safety import copy_permitted_tree, file_manifest, linked
 from ...primitives import digest, read_json, save_json
 
@@ -23,18 +25,29 @@ def export_kb_snapshot(source: Path, out: Path) -> dict:
     corpus_dir = out / "corpus"
     copy_permitted_tree(source, corpus_dir, policy=KB_PATH_POLICY)
 
+    metadata_src = resolve_drive_metadata(source)
+    has_drive_metadata = False
+    if metadata_src is not None:
+        shutil.copyfile(metadata_src, out / "drive_metadata.json")
+        has_drive_metadata = True
+
     hashes = file_manifest(corpus_dir, policy=KB_PATH_POLICY)
     manifest = {"files": hashes, "digest": digest(hashes)}
     save_json(out / "manifest.json", manifest)
     save_json(out / "files.json", hashes)
-    return {"files": len(hashes), "digest": manifest["digest"], "snapshot": str(out)}
+    return {
+        "files": len(hashes),
+        "digest": manifest["digest"],
+        "snapshot": str(out),
+        "drive_metadata": has_drive_metadata,
+    }
 
 
 def kb_corpus_dir(snapshot: Path) -> Path:
     snapshot = Path(snapshot)
     if linked(snapshot):
         raise ValueError(f"KB snapshot path must not be a symlink: {snapshot}")
-    for sidecar in ("manifest.json", "files.json"):
+    for sidecar in ("manifest.json", "files.json", "drive_metadata.json"):
         if linked(snapshot / sidecar):
             raise ValueError(f"KB {sidecar} must not be a symlink: {snapshot / sidecar}")
     corpus = snapshot / "corpus"

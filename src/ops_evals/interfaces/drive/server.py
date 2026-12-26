@@ -13,11 +13,21 @@ from pathlib import Path
 from typing import Any
 
 try:
+    from ops_evals.interfaces.doc_text import extract_document_text, normalize_text
     from ops_evals.interfaces.mcp_stdio import StdioMcpServer, positive_int
 except ImportError:
+    from doc_text import extract_document_text, normalize_text  # type: ignore[no-redef]
     from mcp_stdio import StdioMcpServer, positive_int  # type: ignore[no-redef]
 
 IGNORED_METADATA_FILES = frozenset({"drive_metadata.json", "sources.json"})
+_OFFICE_MIME_TYPES = {
+    ".md": "text/markdown",
+    ".pdf": "application/pdf",
+    ".doc": "application/msword",
+    ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    ".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+    ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+}
 
 
 def _file_id(rel_path: str) -> str:
@@ -29,9 +39,9 @@ def _drive_id(name: str) -> str:
 
 
 def _mime_type(rel_path: str) -> str:
-    lower = rel_path.lower()
-    if lower.endswith(".md"):
-        return "text/markdown"
+    ext = Path(rel_path).suffix.lower()
+    if ext in _OFFICE_MIME_TYPES:
+        return _OFFICE_MIME_TYPES[ext]
     guessed, _ = mimetypes.guess_type(rel_path)
     return guessed or "text/plain"
 
@@ -133,6 +143,16 @@ def build_server(
     def _override(rel: str) -> dict[str, Any]:
         entry = file_overrides.get(rel)
         return entry if isinstance(entry, dict) else {}
+
+    text_cache: dict[str, str] = {}
+
+    def _read_doc_text(rel: str) -> str:
+        if rel not in text_cache:
+            override = _override(rel)
+            raw_override = override.get("extracted_text")
+            text_override = raw_override if isinstance(raw_override, str) else None
+            text_cache[rel] = extract_document_text(by_path[rel], extracted_text_override=text_override)
+        return text_cache[rel]
 
     def _meta(rel: str) -> dict[str, Any]:
         target = by_path[rel]
@@ -260,13 +280,13 @@ def build_server(
         }
 
     def _search_files(args: dict[str, Any]) -> dict[str, Any]:
-        query = str(args.get("query") or "").strip().casefold()
+        query = normalize_text(str(args.get("query") or "")).casefold()
         drive_filter = str(args.get("drive") or "").strip()
         folder = _normalize_folder(args.get("folder"))
         mime_filter = str(args.get("mime_type") or "").strip().casefold()
         limit = positive_int(args.get("limit"), "limit", 20, maximum=100)
         matches: list[dict[str, Any]] = []
-        for rel, target in by_path.items():
+        for rel in by_path:
             if drive_filter and not _matches_drive(rel, drive_filter):
                 continue
             if folder and not rel.startswith(folder + "/"):
@@ -274,22 +294,27 @@ def build_server(
             meta = _meta(rel)
             if mime_filter and meta["mime_type"].casefold() != mime_filter:
                 continue
-            text = target.read_text(encoding="utf-8", errors="replace")
+            try:
+                text = _read_doc_text(rel)
+            except ValueError:
+                text = ""
+            norm_text = normalize_text(text).casefold()
             score = 0
             if not query:
                 score = 1
             else:
-                if query in rel.casefold() or query in meta["title"].casefold():
+                if query in rel.casefold() or query in normalize_text(meta["title"]).casefold():
                     score += 3
-                if query in text.casefold():
+                if query in norm_text:
                     score += 1
             if score > 0:
                 snippet = ""
                 if query:
-                    pos = text.casefold().find(query)
+                    pos = norm_text.find(query)
                     if pos >= 0:
+                        display = normalize_text(text)
                         start = max(0, pos - 60)
-                        snippet = text[start : pos + len(query) + 100].replace("\n", " ").strip()
+                        snippet = display[start : pos + len(query) + 100].strip()
                 matches.append({**meta, "score": score, "snippet": snippet})
         matches.sort(key=lambda item: (-item["score"], item["path"]))
         return {"files": [{k: v for k, v in m.items() if k != "score"} for m in matches[:limit]]}
@@ -319,7 +344,7 @@ def build_server(
 
     def _read_file(args: dict[str, Any]) -> dict[str, Any]:
         rel = _resolve_ref(str(args.get("file_id_or_path") or ""))
-        full_text = by_path[rel].read_text(encoding="utf-8", errors="replace")
+        full_text = _read_doc_text(rel)
         lines = full_text.splitlines()
         total_lines = len(lines)
         raw_start = args.get("line_start")
@@ -354,11 +379,7 @@ def build_server(
             for rev in _revisions_for(rel):
                 if rev["revision_id"] == rev_id:
                     meta = _meta(rel)
-                    content = (
-                        rev["_content"]
-                        if isinstance(rev.get("_content"), str)
-                        else by_path[rel].read_text(encoding="utf-8", errors="replace")
-                    )
+                    content = rev["_content"] if isinstance(rev.get("_content"), str) else _read_doc_text(rel)
                     return {
                         "file_id": meta["file_id"],
                         "path": rel,
@@ -429,7 +450,10 @@ def build_server(
     )
     server.register_tool(
         name="read_file",
-        description="Read UTF-8 content of a Drive file by file_id or relative path (supports optional line range).",
+        description=(
+            "Read extracted text content of a Drive file (Markdown, text, PDF, DOCX, PPTX, XLSX, DOC) "
+            "by file_id or relative path (supports optional line range)."
+        ),
         input_schema={
             "type": "object",
             "properties": {
