@@ -8,7 +8,13 @@ import subprocess
 from pathlib import Path
 
 from ..primitives import save_json
-from .config import FORBIDDEN_HUB_FLAGS, compile_job_config
+from .config import (
+    ANTIGRAVITY_OAUTH_ADAPTER_DIR,
+    ANTIGRAVITY_OAUTH_IMPORT_PATH,
+    FORBIDDEN_HUB_FLAGS,
+    antigravity_oauth_requested,
+    compile_job_config,
+)
 from .types import HarborJobSpec
 
 SEMVER_PATTERN = re.compile(r"\b(\d+)\.(\d+)\.(\d+)(?:[A-Za-z0-9.+-]*)?\b")
@@ -53,14 +59,29 @@ def run_harbor_job(
             raise ValueError(f"Harbor Hub / remote flag {flag!r} is forbidden in private evaluations")
 
     config = compile_job_config(spec)
+    env = dict(os.environ)
+    if extra_env:
+        env.update(extra_env)
+
+    if antigravity_oauth_requested(env):
+        rewrote_agy = False
+        for agent in config.get("agents") or ():
+            if agent.get("name") == "antigravity-cli":
+                agent.pop("name", None)
+                agent["import_path"] = ANTIGRAVITY_OAUTH_IMPORT_PATH
+                rewrote_agy = True
+        if rewrote_agy:
+            adapter_dir = str(ANTIGRAVITY_OAUTH_ADAPTER_DIR)
+            existing_pythonpath = env.get("PYTHONPATH", "")
+            env["PYTHONPATH"] = (
+                f"{adapter_dir}{os.pathsep}{existing_pythonpath}" if existing_pythonpath else adapter_dir
+            )
+
     save_json(config_path, config)
     spec.jobs_dir.mkdir(parents=True, exist_ok=True)
     log_path.parent.mkdir(parents=True, exist_ok=True)
 
     command = [harbor_bin, "run", "--config", str(config_path), *extra_args]
-    env = dict(os.environ)
-    if extra_env:
-        env.update(extra_env)
 
     completed = run_proc(command, env=env, capture_output=True, text=True, check=False)
     combined = (completed.stdout or "") + ("\n--- STDERR ---\n" + completed.stderr if completed.stderr else "")

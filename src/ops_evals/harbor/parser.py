@@ -12,7 +12,7 @@ from ..accounting import normalize_harbor_usage
 from ..path_safety import is_contained_regular_file, linked
 from ..primitives import read_json
 from ..traces import inspect_trajectory
-from .config import canonical_agent_signature, compile_agent_config
+from .config import canonical_agent_signature, compile_agent_config, normalize_agent_identity
 from .types import HarborTrialRecord, ProfileSpec
 
 PHASE_NAMES = ("environment_setup", "agent_setup", "agent_execution", "verifier")
@@ -112,7 +112,7 @@ def _path_matches(expected: str, observed: Any) -> bool:
 
 def _matches_compiled_profile(agent_cfg: dict[str, Any], compiled: dict[str, Any]) -> bool:
     """Fallback matcher resilient to Harbor-injected default kwargs or resolved local paths."""
-    if agent_cfg.get("name") != compiled.get("name"):
+    if normalize_agent_identity(agent_cfg) != normalize_agent_identity(compiled):
         return False
     if agent_cfg.get("model_name") != compiled.get("model_name"):
         return False

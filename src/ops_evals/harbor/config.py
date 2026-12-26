@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import re
+from collections.abc import Mapping
 from copy import deepcopy
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -12,6 +13,9 @@ from ..primitives import digest, safe_id
 from .types import HarborJobSpec, McpServerSpec, ProfileSpec, UserAgentSpec
 
 SUPPORTED_AGENTS = frozenset({"codex", "claude-code", "antigravity-cli", "hermes", "oracle", "nop"})
+ANTIGRAVITY_OAUTH_IMPORT_PATH = "antigravity_oauth:AntigravityOAuthCli"
+ANTIGRAVITY_OAUTH_ADAPTER_DIR = Path(__file__).resolve().parent / "adapters"
+_TRUTHY_ENV_VALUES = frozenset({"1", "true", "yes", "on"})
 MODEL_FREE_AGENTS = frozenset({"oracle", "nop"})
 SUPPORTED_ENVS = frozenset({"modal", "docker"})
 ACP_CAPABLE_AGENTS = frozenset({"codex", "claude-code"})
@@ -200,10 +204,26 @@ def compile_agent_config(profile: ProfileSpec, *, timeout_seconds: int | None = 
     return config
 
 
+def antigravity_oauth_requested(env: Mapping[str, str]) -> bool:
+    """Return True when runtime env opts Antigravity CLI into OAuth token-file auth."""
+    if (env.get("AGY_OAUTH_TOKEN_PATH") or "").strip():
+        return True
+    raw_force = (env.get("AGY_FORCE_OAUTH") or "").strip().lower()
+    return raw_force in _TRUTHY_ENV_VALUES
+
+
+def normalize_agent_identity(agent_config: Mapping[str, Any]) -> str | None:
+    """Normalize custom Antigravity OAuth import_path back to its canonical agent name."""
+    name = agent_config.get("name")
+    if name is None and agent_config.get("import_path") == ANTIGRAVITY_OAUTH_IMPORT_PATH:
+        return "antigravity-cli"
+    return name if isinstance(name, str) else None
+
+
 def canonical_agent_signature(agent_config: dict[str, Any]) -> str:
     """Compute a stable signature for bijective Harbor AgentConfig <-> profile_id mapping."""
     canonical = {
-        "name": agent_config.get("name"),
+        "name": normalize_agent_identity(agent_config),
         "model_name": agent_config.get("model_name"),
         "model_api_key_name": agent_config.get("model_api_key_name"),
         "skills": list(agent_config.get("skills") or []),
