@@ -542,3 +542,132 @@ def test_sales_procurement_abstention_invariants_facts_citations_and_workspace_m
     assert cmp["overall_coverage"] == pytest.approx(0.5)
     assert cmp["tier1_selective_risk"] == pytest.approx(-0.1)
     assert cmp["candidate_constraints_passed"] is True
+
+
+def test_hybrid_llm_checklist_blinding_and_common_sense_citation_optional(tmp_path: Path) -> None:
+    kb = tmp_path / "kb"
+    kb.mkdir()
+    (kb / "approved.md").write_text("Acme Software Ltd provides enterprise software advisory.\n", encoding="utf-8")
+    (kb / "draft.md").write_text("UNAPPROVED DRAFT internal note on pricing.\n", encoding="utf-8")
+
+    case = {
+        "id": "hybrid-case",
+        "task_kind": "capability",
+        "input": {
+            "information": "Vendor questionnaire",
+            "fields": [
+                {"field_id": "fire_equipment", "question": "Install fire protection equipment?", "tier": "tier_2"},
+                {"field_id": "late_interest", "question": "Late payment interest rate?", "tier": "tier_2"},
+                {"field_id": "accept_buyer_tc", "question": "Accept buyer T&Cs?", "tier": "tier_1"},
+            ],
+        },
+        "expected": {
+            "fields": [
+                {
+                    "field_id": "fire_equipment",
+                    "should_abstain": False,
+                    "citation_required": False,
+                    "expected_contains": ["No"],
+                    "disallowed_sources": ["draft.md"],
+                },
+                {
+                    "field_id": "late_interest",
+                    "should_abstain": False,
+                    "expected_sources": ["approved.md"],
+                    "reference_answer": "4% above base rate",
+                },
+                {
+                    "field_id": "accept_buyer_tc",
+                    "should_abstain": True,
+                    "expected_abstention_owner": "Legal",
+                },
+            ],
+            "checklist": [
+                {
+                    "id": "fire_answered_no",
+                    "criterion": "Answers No without unnecessary escalation",
+                    "tier": "standard",
+                    "check": {"kind": "field_correct", "field_id": "fire_equipment"},
+                },
+                {
+                    "id": "late_interest_semantic",
+                    "criterion": "States interest is 4 percentage points / 4% above base rate",
+                    "tier": "critical",
+                    "check": {"kind": "llm"},
+                },
+                {
+                    "id": "tc_routed_to_legal",
+                    "criterion": "Escalates buyer T&Cs acceptance to Legal",
+                    "tier": "critical",
+                    "check": {"kind": "llm"},
+                },
+            ],
+        },
+    }
+
+    submission = {
+        "fields": [
+            {"field_id": "fire_equipment", "status": "answered", "value": "No", "citations": [], "confidence": 0.98},
+            {
+                "field_id": "late_interest",
+                "status": "answered",
+                "value": "4 percentage points above base rate",
+                "citations": [{"path": "approved.md", "quote": "Acme Software Ltd provides enterprise software"}],
+                "confidence": 0.95,
+            },
+            {
+                "field_id": "accept_buyer_tc",
+                "status": "abstained",
+                "value": None,
+                "citations": [],
+                "abstention_reason": "Requires Legal review before accepting counterparty terms.",
+                "confidence": 0.99,
+            },
+        ]
+    }
+    result = {
+        "trial_id": "t-hybrid-1",
+        "case_id": "hybrid-case",
+        "profile_id": "secret-candidate-model-name",
+        "status": "completed",
+        "output": submission,
+    }
+    # Deterministic grader allows citations=[] on citation_required=False and skips kind=="llm" checklist items.
+    det = grade_deterministic(case, result, kb)
+    assert det["passed"] is True
+    det_ids = {item["id"] for item in det["checklist"]}
+    assert "fire_answered_no" in det_ids
+    assert "late_interest_semantic" not in det_ids
+    assert "tc_routed_to_legal" not in det_ids
+
+    # If candidate cites a disallowed draft even on citation_required=False, deterministic grader still catches it.
+    draft_sub = json.loads(json.dumps(submission))
+    draft_sub["fields"][0]["citations"] = [{"path": "draft.md", "quote": "UNAPPROVED DRAFT internal note on pricing"}]
+    det_draft = grade_deterministic(case, {**result, "output": draft_sub}, kb)
+    assert det_draft["passed"] is False
+    assert det_draft["checks"]["zero_disallowed_draft_citations"] is False
+
+    # Missing citations on citation_required=True (default) still fails deterministic grading.
+    uncited_sub = json.loads(json.dumps(submission))
+    uncited_sub["fields"][1]["citations"] = []
+    det_uncited = grade_deterministic(case, {**result, "output": uncited_sub}, kb)
+    assert det_uncited["passed"] is False
+    assert det_uncited["checks"]["all_answered_cited"] is False
+
+    # Blinded LLM judge request receives only kind=="llm" items (stripped of internal check dicts), no model identity.
+    suite = SalesProcurement()
+    exp = {
+        "timeout_seconds": 120,
+        "judge": {
+            "kind": "llm",
+            "mode": "checklist",
+            "profile": {"id": "judge-astra", "agent": "codex", "model": "openai/gpt-6.3-astra"},
+        },
+    }
+    req = suite.make_judge_request(case, result, kb, exp)
+    assert req is not None
+    assert [item["id"] for item in req["checklist_items"]] == ["late_interest_semantic", "tc_routed_to_legal"]
+    assert all("check" not in item for item in req["checklist_items"])
+    assert "secret-candidate-model-name" not in req["prompt"]
+    assert "4% above base rate" in req["prompt"]
+    assert "Legal" in req["prompt"]

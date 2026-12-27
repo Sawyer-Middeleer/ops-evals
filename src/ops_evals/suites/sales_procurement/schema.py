@@ -61,7 +61,6 @@ FORM_OUTPUT_SCHEMA = {
                         "then": {
                             "properties": {
                                 "value": {"type": "string", "minLength": 1},
-                                "citations": {"minItems": 1},
                             },
                         },
                     },
