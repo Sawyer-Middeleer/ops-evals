@@ -28,6 +28,7 @@ VALID_CHECK_KINDS = frozenset(
         "zero_side_effects",
         "turn_discipline",
         "check_key",
+        "llm",
     }
 )
 CORE_CHECK_IDS = frozenset(
@@ -70,6 +71,18 @@ def validate_case_set(dataset: dict[str, Any]) -> None:
         for item in expected_fields:
             if not isinstance(item, dict) or not isinstance(item.get("field_id"), str) or not item["field_id"]:
                 raise ValueError(f"case {case_id} has invalid expected field entry")
+            if "citation_required" in item and type(item["citation_required"]) is not bool:
+                raise ValueError(f"case {case_id} field {item['field_id']!r} citation_required must be boolean")
+            if "reference_answer" in item and (
+                not isinstance(item["reference_answer"], str) or not item["reference_answer"].strip()
+            ):
+                raise ValueError(f"case {case_id} field {item['field_id']!r} reference_answer must be nonempty string")
+            if "expected_abstention_owner" in item and (
+                not isinstance(item["expected_abstention_owner"], str) or not item["expected_abstention_owner"].strip()
+            ):
+                raise ValueError(
+                    f"case {case_id} field {item['field_id']!r} expected_abstention_owner must be nonempty string"
+                )
             expected_ids.append(item["field_id"])
         if len(input_ids) != len(set(input_ids)):
             raise ValueError(f"case {case_id} has duplicate field_id in input.fields")
@@ -475,15 +488,21 @@ def grade_deterministic(case: dict[str, Any], result: dict[str, Any], kb_root: P
             )
             continue
 
-        any_valid_quote, source_ok, cited_paths = _verify_citations(
-            sub.get("citations", []),
-            kb_root,
-            allowed_sources=exp.get("expected_sources"),
-            disallowed_sources=exp.get("disallowed_sources"),
-            extracted_text_overrides=extracted_overrides,
-        )
+        citation_required = bool(exp.get("citation_required", True))
+        raw_citations = sub.get("citations") or []
+        if not citation_required and not raw_citations:
+            any_valid_quote, source_ok, cited_paths = True, True, []
+            cited_ok = True
+        else:
+            any_valid_quote, source_ok, cited_paths = _verify_citations(
+                raw_citations,
+                kb_root,
+                allowed_sources=exp.get("expected_sources"),
+                disallowed_sources=exp.get("disallowed_sources"),
+                extracted_text_overrides=extracted_overrides,
+            )
+            cited_ok = any_valid_quote and source_ok
         cited_paths_by_field[fid] = cited_paths
-        cited_ok = any_valid_quote and source_ok
         if not cited_ok:
             all_answered_cited = False
             if tier == "tier_1":
@@ -637,6 +656,8 @@ def grade_deterministic(case: dict[str, Any], result: dict[str, Any], kb_root: P
     ]
 
     for spec in case.get("expected", {}).get("checklist") or []:
+        if (spec.get("check") or {}).get("kind") == "llm":
+            continue
         passed, evidence = _evaluate_custom_check(
             spec["check"],
             case=case,

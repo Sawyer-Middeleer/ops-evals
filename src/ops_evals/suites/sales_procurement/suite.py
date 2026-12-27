@@ -8,12 +8,13 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
+from ...grading import judge_request
 from ...harbor import CompiledTask, HarborTrialRecord, render_task_toml, write_task_files
 from ...interfaces.drive.pack import AUDIT_LOG_CONTAINER_PATH, DrivePack, resolve_drive_metadata
 from ...interfaces.drive.server import build_server
 from ...interfaces.local_files import LocalFilesPack
 from ...path_safety import copy_permitted_tree
-from ...primitives import read_json
+from ...primitives import digest, read_json
 from ...suite import HARBOR_BASE_DOCKERFILE, EvaluationSuite
 from .grading import grade_deterministic, validate_case_set
 from .metrics import procurement_compare_metrics, procurement_metrics, procurement_observations
@@ -31,6 +32,21 @@ COLLECTOR_PATH = SUITE_DIR / "collector.py"
 def _sanitized_turns(case: dict[str, Any]) -> list[dict[str, Any]]:
     turns = case.get("input", {}).get("turns") or []
     return [{"turn": t["turn"], "role": t["role"], "message": t["message"]} for t in turns if isinstance(t, dict)]
+
+
+def _llm_checklist_items(case: dict[str, Any]) -> list[dict[str, Any]]:
+    """Return LLM-scoped checklist items when present, else all checklist items (stripped of internal checks)."""
+    raw = case.get("expected", {}).get("checklist") or []
+    llm_only = [item for item in raw if isinstance(item, dict) and (item.get("check") or {}).get("kind") == "llm"]
+    selected = llm_only if llm_only else [item for item in raw if isinstance(item, dict)]
+    return [
+        {
+            "id": item["id"],
+            "criterion": str(item.get("criterion") or ""),
+            "tier": item.get("tier", "standard"),
+        }
+        for item in selected
+    ]
 
 
 def _default_drive_oracle_calls(case: dict[str, Any]) -> list[dict[str, Any]]:
@@ -338,11 +354,32 @@ class SalesProcurement(EvaluationSuite):
         del snapshot
         if result.get("output") is None:
             return None
+        # Strictly blinded: omit candidate profile_id, model, agent, and skill metadata.
         return {
             "form_fields": case["input"].get("fields", []),
             "buyer_context": case["input"].get("information", ""),
             "turns": _sanitized_turns(case),
             "expected_fields": case["expected"].get("fields", []),
-            "checklist": case["expected"].get("checklist", []),
+            "checklist": _llm_checklist_items(case),
             "candidate_submission": result["output"],
         }
+
+    def make_judge_request(self, case: dict, result: dict, snapshot: Path | None, experiment: dict) -> dict | None:
+        evidence = self.judge_evidence(case, result, snapshot)
+        if evidence is None:
+            return None
+        judge = experiment["judge"]
+        mode = judge.get("mode", "rubric")
+        checklist_items = _llm_checklist_items(case) if mode in ("checklist", "both") else None
+        return judge_request(
+            result,
+            judge["profile"],
+            prompt=self.render_prompt("judge", evidence),
+            rubric_revision=digest(self.prompts["judge"]),
+            dimensions=self.judge_dimensions if mode in ("rubric", "both") else (),
+            checklist_items=checklist_items,
+            mode=mode,
+            timeout_seconds=experiment["timeout_seconds"],
+            threshold=judge.get("threshold"),
+            tool_using=judge.get("tool_using", False),
+        )
