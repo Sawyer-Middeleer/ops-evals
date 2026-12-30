@@ -160,6 +160,10 @@ The packaged `src/ops_evals/suites/*/data/` directories hold only **minimal synt
 - **Bring your own tool interface (`InterfacePack`):** Register a custom `ops_evals.interfaces` entry point that bundles a deterministic `stdio` MCP server (wired automatically into Harbor's `[[environment.mcp_servers]]`) while reusing the existing suites, host-side graders, and metrics.
 - **Add a private suite (`EvaluationSuite`):** Subclass `ops_evals.EvaluationSuite` in your own repository and register it under `[project.entry-points."ops_evals.suites"]`.
 
+## Published Benchmarks
+
+- [Real Enterprise Procurement Portal Benchmark](benchmarks/sales-procurement-portal/README.md) — 5 frontier models × 3 effort levels × with/without domain skill across 3 repetitions (630 candidate + 630 blinded judge trials, 103 real portal fields) reporting 103-field `pass^3` vs. cost effort curves.
+
 ## Architecture, Principles & Benchmark Parity
 
 - [AGENTS.md](AGENTS.md) — repository design principles, privacy guarantees, and extension contracts.
